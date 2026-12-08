@@ -1,6 +1,7 @@
 {
   "id": "paseo-auth-sync",
   "name": "Auth Sync",
+  "icon": "assets/icon.png",
   "media": [],
   "requirements": {
     "paseo": ">=0.19.0"

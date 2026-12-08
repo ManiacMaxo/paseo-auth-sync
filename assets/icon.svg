@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E242B" />
+      <stop offset="100%" stop-color="#11151A" />
+    </linearGradient>
+    <radialGradient id="ambient-glow" cx="256" cy="244" r="215" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="sync-grad" x1="96" y1="96" x2="416" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#14B8A6" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg-grad)" />
+  <rect width="512" height="512" fill="url(#ambient-glow)" />
+  <g fill="none" stroke="url(#sync-grad)" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 141.45 141.45 A 162 162 0 0 1 414.46 289.68" />
+    <path d="M 447.16 260.24 L 414.46 289.68 L 388.6 254.08" />
+    <path d="M 370.55 370.55 A 162 162 0 0 1 97.54 222.32" />
+    <path d="M 64.84 251.76 L 97.54 222.32 L 123.4 257.92" />
+  </g>
+  <g fill="none" stroke="#F8FAFC" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="214" cy="298" r="34" />
+    <path d="M 238.04 273.96 L 324 188" />
+    <path d="M 320 192 L 344 216" />
+    <path d="M 287.5 224.5 L 304.5 241.5" />
+  </g>
+</svg>
