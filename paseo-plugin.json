@@ -5,5 +5,8 @@
   "media": [],
   "requirements": {
     "paseo": ">=0.19.0"
-  }
+  },
+  "build": [
+    ["pnpm", "install", "--prod", "--frozen-lockfile", "--ignore-scripts"]
+  ]
 }
