@@ -1,29 +1,41 @@
-<!--
-OVERVIEW.md is required to list your plugin in the registry. Keep it beside
-paseo-plugin.json in your repository at the pinned commit and in your npm package.
-Replace this comment with useful facts before publishing.
+# Auth Sync
 
-This overview is for people choosing a plugin in Paseo, on the plugin page under
-its install command. README assumes a GitHub audience and includes technical
-details, installation instructions, and badges. Long, AI-generated READMEs leave
-people reading past that material to understand what the plugin does.
+Auth Sync keeps one shared login for each supported AI provider synchronized across connected Paseo daemons. It prevents single-use OAuth refresh token collisions by electing one leader per provider to perform proactive refreshes and push updated tokens to peers.
 
-Write these parts in order, including only what helps someone decide to install:
+## How it works
 
-1. Describe what your plugin is and does in plain terms first.
-2. Explain how it works only when it is not obvious.
-3. Explain setup when needed: settings, accounts, tokens, providers, tools, or
-   other plugins. Include applicable daemon version and operating system
-   requirements. Setup guidance is allowed; installation instructions are not.
-4. Explain capabilities and settings worth understanding, what each option does,
-   what the plugin reads or sends and where, permissions, and known limits.
+Each host inspects its local Paseo provider snapshot and joins the sync group for every supported provider that is enabled and available on that host. Hosts connect directly to one another over Paseo host routes, complete a mutual handshake, and elect the member with the lowest ASCII server ID as the leader for each provider.
 
-Length follows complexity; a theme needs one paragraph. Choose headings only
-when they help. Use sentence case and plain factual language, with no em dashes.
-Omit installation commands, badges, changelog, contributing or license sections,
-marketing, and unsupported claims. Avoid implementation filler such as empty
-cleanup functions, theme-token field lists, or lists of absent features.
+Only the elected leader runs proactive OAuth refreshes for a provider. After a refresh succeeds, the leader writes the new credentials atomically to its local journal and provider store, then pushes the updated revision to every online peer in that provider group. On startup or after system sleep, each host pauses scheduled refreshes until a digest and pull round completes.
 
-To translate the overview, add a whole copy beside this file named for the
-language, such as OVERVIEW.zh-CN.md. Readers in that language see it instead.
--->
+## Setup
+
+- Requires Paseo `>=0.19.0` on macOS or Linux.
+- Configure direct two-way Paseo host links between every pair of daemons that should share credentials, and grant `daemon.manage` on each link.
+- Keep the plugin runtime ID set to `paseo-auth-sync` on every participating host.
+- Log in normally to each provider on one host. The watcher detects local logins and pushes credentials to peers in that provider group.
+
+## Capabilities and settings
+
+Supported version 1 providers:
+
+- `claude`: macOS Keychain (`Claude Code-credentials`) or `~/.claude/.credentials.json`, preserving `mcpOAuth` entries and aborting if `keychainOverflow` is present.
+- `pi`: `~/.pi/agent/auth.json` with `proper-lockfile` locking, strict typed object validation, rejection of `!command` entries, and per-sub-provider merging.
+- `antigravity`: macOS Keychain (`gemini` / `antigravity`), Linux `secret-tool`, or `~/.gemini/antigravity-cli/cache/antigravity-oauth-token`, delegating refresh to the local `agy models` CLI command without embedded client secrets.
+- `mistral-vibe`: macOS Keychain (`ai.mistral.vibe` and `ai.mistral.vibe.oidc`), Linux `secret-tool`, or `~/.vibe/.env` and `~/.vibe/oidc_tokens.json`.
+
+Host-scoped settings under Settings > Plugins > Auth Sync:
+
+- `enabled`: turn synchronization on or off on this host.
+- `excludeProviders`: list of providers to keep local to this host.
+- `syncPiEnvRefs`: allow syncing environment variable references in Pi API key entries (off by default).
+- `warnOnAccountMismatch`: hold automatic pushes and alert if a local login changes account fingerprint.
+- Refresh lead fraction, minimum and maximum lead minutes, anti-entropy interval, keychain poll interval, startup sync timeout, and leader settle delay.
+
+## Data access, permissions, and limits
+
+- Reads and writes local provider credential stores and maintains a mode `0600` write-ahead journal under `<PASEO_HOME>/plugin-data/paseo-auth-sync/journal.json`.
+- Sends credentials only over direct Paseo host routes to verified peers that have the same provider enabled. Client UI views and logs never receive or print secret tokens.
+- Uses an `agent.open.before` hook with a 15-second timeout that fails open if a leader is unreachable.
+- Requires a full symmetric mesh; peers without direct two-way links trigger an incomplete mesh warning and are excluded from sync groups.
+- Active Mistral Vibe sessions cache API keys in memory and read synced updates on the next session.
