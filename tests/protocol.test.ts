@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostDirectory } from "@getpaseo/client";
+import type { SubscriptionEvent } from "@getpaseo/plugin";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   KeychainOverflowError,
@@ -20,10 +21,20 @@ import type {
 import {
   type LocalDaemonClient,
   PaseoRelayTransport,
+  type PluginRpcSubscription,
   type RoutedDaemonClient,
   createDefaultClientFactory,
   readLocalPaseoBootstrap,
 } from "../server/transport/paseo-relay";
+import type {
+  meshChannelStream,
+  meshDigestRpc,
+  meshPeerStateRpc,
+  meshPullRpc,
+  meshPushRpc,
+  meshRefreshRpc,
+  meshReplyRpc,
+} from "../shared/contracts";
 import { DEFAULT_AUTH_SYNC_SETTINGS } from "../shared/settings";
 import type { AuthRecordEnvelope, AuthRecordMeta } from "../shared/types";
 
@@ -49,6 +60,7 @@ class FakeAdapter implements ProviderAuthAdapter {
   records: AuthRecordEnvelope[] = [];
   written: AuthRecordEnvelope[] = [];
   refreshed: AuthRecordEnvelope | null = null;
+  onRefresh?: (current: AuthRecordEnvelope) => Promise<AuthRecordEnvelope | null>;
   suppressed = false;
 
   constructor(providerId: string) {
@@ -70,12 +82,34 @@ class FakeAdapter implements ProviderAuthAdapter {
     else this.records.push(structuredClone(envelope));
   }
 
-  async refreshSlot(): Promise<AuthRecordEnvelope | null> {
+  async refreshSlot(current: AuthRecordEnvelope): Promise<AuthRecordEnvelope | null> {
+    if (this.onRefresh) {
+      return this.onRefresh(current);
+    }
     return this.refreshed ? structuredClone(this.refreshed) : null;
   }
 
   watch(): () => void {
     return () => undefined;
+  }
+}
+
+interface MockChannelController {
+  input: unknown;
+  pushEvent: (event: SubscriptionEvent<typeof meshChannelStream>) => void;
+  closeWith: (error?: string) => void;
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
 
@@ -209,7 +243,7 @@ describe("PaseoRelayTransport", () => {
     ]);
   });
 
-  it("pools routed clients, observes provider events, excludes inbound-only peers from knownPeerIds, and marks no_plugin", async () => {
+  it("opens outbound mesh.channel, handles inbound channel, syncs state updates, and marks no_plugin", async () => {
     let hostObserver:
       | {
           snapshot(directory: HostDirectory): void;
@@ -233,8 +267,16 @@ describe("PaseoRelayTransport", () => {
       },
       release: eventsRelease,
     }));
-    const sentHellos: Array<{ serverId: string; payload: { knownPeerIds: string[]; excludedProviders: string[] } }> = [];
 
+    const channelOpens: Array<{
+      serverId: string;
+      input: { knownPeerIds: string[]; excludedProviders: string[]; enabledProviders: string[] };
+    }> = [];
+    const outboundPeerStates: Array<{
+      serverId: string;
+      input: { knownPeerIds: string[]; excludedProviders: string[]; enabledProviders: string[] };
+    }> = [];
+    const channelsByPeer = new Map<string, MockChannelController>();
     const closedRoutes: string[] = [];
     const closedRemoteClients: string[] = [];
 
@@ -282,6 +324,7 @@ describe("PaseoRelayTransport", () => {
         ],
       })),
       invokePluginRpc: vi.fn(async () => ({})),
+      observePluginRpc: vi.fn(),
       observeHosts: () => ({
         ready: Promise.resolve({ ...initialDirectory, subscriptionId: "sub-1" }),
         subscribe(observer) {
@@ -310,34 +353,87 @@ describe("PaseoRelayTransport", () => {
           close: async () => {
             closedRemoteClients.push(serverId);
           },
-          getProvidersSnapshot: async () => ({
-            entries:
-              serverId === "srv_B"
-                ? [
-                    { provider: "claude", enabled: true, status: "ready" },
-                    { provider: "pi", enabled: true, status: "unavailable" },
-                  ]
-                : [{ provider: "claude", enabled: true, status: "ready" }],
-          }),
+          getProvidersSnapshot: async () => ({ entries: [] }),
           invokePluginRpc: async (_pluginId, method, input) => {
-            if (serverId === "srv_C") {
-              throw new Error("Plugin is not available");
-            }
-            if (method === "mesh.hello") {
-              sentHellos.push({
+            if (method === "mesh.peer_state") {
+              outboundPeerStates.push({
                 serverId,
-                payload: input as { knownPeerIds: string[]; excludedProviders: string[] },
+                input: input as {
+                  knownPeerIds: string[];
+                  excludedProviders: string[];
+                  enabledProviders: string[];
+                },
               });
-              return {
-                serverId: "srv_B",
-                label: "Host B",
-                pluginVersion: "0.1.0",
-                os: "linux",
-                excludedProviders: [],
-                knownPeerIds: ["srv_A"],
-              };
+              return { accepted: true };
             }
             return { ok: true };
+          },
+          observePluginRpc: (_pluginId, method, input): PluginRpcSubscription => {
+            expect(method).toBe("mesh.channel");
+            let observerRef:
+              | {
+                  snapshot(snapshot: { subscriptionId: string }): void;
+                  update(message: { type: string; payload?: unknown }): void;
+                  error?(error: unknown): void;
+                }
+              | undefined;
+            const subId = `sub-${serverId}`;
+            const ready = new Promise<{ subscriptionId: string }>((resolve, reject) => {
+              queueMicrotask(() => {
+                if (serverId === "srv_C") {
+                  const err = new Error("Plugin is not available");
+                  observerRef?.error?.(err);
+                  reject(err);
+                  return;
+                }
+                channelOpens.push({
+                  serverId,
+                  input: input as {
+                    knownPeerIds: string[];
+                    excludedProviders: string[];
+                    enabledProviders: string[];
+                  },
+                });
+                const controller: MockChannelController = {
+                  input,
+                  pushEvent: (event) => {
+                    observerRef?.update({
+                      type: "plugin.rpc.event",
+                      payload: { subscriptionId: subId, event },
+                    });
+                  },
+                  closeWith: (error) => {
+                    observerRef?.update({
+                      type: "plugin.rpc.closed",
+                      payload: { subscriptionId: subId, ...(error ? { error } : {}) },
+                    });
+                  },
+                };
+                channelsByPeer.set(serverId, controller);
+                observerRef?.snapshot({ subscriptionId: subId });
+                resolve({ subscriptionId: subId });
+                controller.pushEvent({
+                  type: "welcome",
+                  serverId: "srv_B",
+                  label: "Host B",
+                  pluginVersion: "0.2.0",
+                  os: "linux",
+                  enabledProviders: ["claude"],
+                  excludedProviders: [],
+                  knownPeerIds: ["srv_A"],
+                });
+              });
+            });
+            return {
+              ready,
+              subscribe(observer) {
+                observerRef = observer;
+                return () => {
+                  observerRef = undefined;
+                };
+              },
+              release: async () => undefined,
+            };
           },
         }),
       },
@@ -361,40 +457,76 @@ describe("PaseoRelayTransport", () => {
       "mistral-vibe:false:ready",
     ]);
 
-    const peersBeforeInbound = transport.listPeers();
-    const peerB = peersBeforeInbound.find((p) => p.serverId === "srv_B");
-    const peerC = peersBeforeInbound.find((p) => p.serverId === "srv_C");
+    const peersAfterStart = transport.listPeers();
+    const peerB = peersAfterStart.find((p) => p.serverId === "srv_B");
+    const peerC = peersAfterStart.find((p) => p.serverId === "srv_C");
     expect(peerB?.enabledProviders).toEqual(["claude"]);
     expect(peerB?.hasPlugin).toBe(true);
-    expect(peerB?.mutualHello).toBe(false);
+    expect(peerB?.channelReady).toBe(true);
+    expect(peerB?.linkDirection).toBe("outbound");
     expect(peerC?.hasPlugin).toBe(false);
+    expect(peerC?.channelReady).toBe(false);
+    expect(peerC?.linkDirection).toBe("none");
 
-    transport.recordInboundHello({
-      serverId: "srv_B",
-      label: "Host B",
-      excludedProviders: [],
-      knownPeerIds: ["srv_A"],
-    });
-    expect(
-      transport.listPeers().find((p) => p.serverId === "srv_B")?.mutualHello,
-    ).toBe(true);
+    expect(channelOpens[0].input.enabledProviders).toEqual(["claude", "pi"]);
+    expect(channelOpens[0].input.knownPeerIds).not.toContain("srv_C");
 
-    transport.recordInboundHello({
-      serverId: "srv_UNCONFIGURED",
-      label: "Ghost Peer",
-      excludedProviders: [],
-      knownPeerIds: ["srv_A"],
-    });
-    const ghost = transport
+    const inboundAbort = new AbortController();
+    const inboundEvents: SubscriptionEvent<typeof meshChannelStream>[] = [];
+    transport.handleMeshChannel(
+      {
+        channelId: "ch-in-1",
+        serverId: "srv_INBOUND",
+        label: "Inbound Peer",
+        pluginVersion: "0.2.0",
+        os: "linux",
+        enabledProviders: ["claude"],
+        excludedProviders: [],
+        knownPeerIds: ["srv_A"],
+      },
+      {
+        push: async (event) => {
+          inboundEvents.push(event);
+        },
+        signal: inboundAbort.signal,
+      },
+    );
+
+    await waitForCondition(() => inboundEvents.length >= 1);
+    expect(inboundEvents[0].type).toBe("welcome");
+    const inboundPeer = transport
       .listPeers()
-      .find((p) => p.serverId === "srv_UNCONFIGURED");
-    expect(ghost?.inHostDirectory).toBe(false);
+      .find((p) => p.serverId === "srv_INBOUND");
+    expect(inboundPeer?.channelReady).toBe(true);
+    expect(inboundPeer?.linkDirection).toBe("inbound");
+    expect(inboundPeer?.inHostDirectory).toBe(false);
 
-    sentHellos.length = 0;
-    await transport.broadcastHello();
-    expect(sentHellos).toHaveLength(1);
-    expect(sentHellos[0].payload.knownPeerIds).not.toContain("srv_UNCONFIGURED");
-    expect(sentHellos[0].payload.knownPeerIds).toContain("srv_B");
+    await waitForCondition(() =>
+      outboundPeerStates.some(
+        (call) =>
+          call.serverId === "srv_B" &&
+          call.input.knownPeerIds.includes("srv_INBOUND"),
+      ),
+    );
+
+    outboundPeerStates.length = 0;
+    inboundEvents.length = 0;
+    await transport.updateLocalPeerState({
+      enabledProviders: ["claude"],
+      excludedProviders: ["pi"],
+    });
+    expect(outboundPeerStates).toHaveLength(1);
+    expect(outboundPeerStates[0].input.excludedProviders).toEqual(["pi"]);
+    expect(inboundEvents).toHaveLength(1);
+    expect(inboundEvents[0]).toMatchObject({
+      type: "peer_state",
+      excludedProviders: ["pi"],
+    });
+
+    inboundAbort.abort();
+    await waitForCondition(
+      () => !transport.listPeers().some((p) => p.serverId === "srv_INBOUND"),
+    );
 
     hostObserver?.update({
       type: "hosts.changed",
@@ -408,26 +540,358 @@ describe("PaseoRelayTransport", () => {
         },
       },
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(closedRemoteClients).toContain("srv_B");
+    await waitForCondition(() => closedRemoteClients.includes("srv_B"));
     expect(closedRoutes).toContain("route-srv_B");
 
     await transport.stop();
     expect(eventsRelease).toHaveBeenCalledTimes(1);
   });
+
+  it("handles reverse RPC calls, timeouts, aborts, spoof checks, reconnect races, dual links, and retry recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      let hostObserver:
+        | {
+            snapshot(directory: HostDirectory): void;
+            update(message: { type: string; payload?: unknown }): void;
+          }
+        | undefined;
+      let bOpens = 0;
+      let bRejectNext = false;
+      const bReplies: Array<{ ok: boolean; error?: string; output?: unknown }> = [];
+      const bInvokeMock = vi.fn(async (_pluginId: string, method: string, input: unknown) => {
+        if (method === "mesh.reply") {
+          bReplies.push(input as { ok: boolean; error?: string; output?: unknown });
+          return { accepted: true };
+        }
+        if (method === "mesh.digest") {
+          return { serverId: "srv_B", records: [], requestedSlots: [] };
+        }
+        return { accepted: true };
+      });
+      const bChannels: MockChannelController[] = [];
+
+      const directory: HostDirectory = {
+        self: { serverId: "srv_A", label: "Host A" },
+        hosts: [
+          {
+            registrationId: "reg-b",
+            serverId: "srv_B",
+            label: "Host B",
+            source: { id: "manual", key: "b" },
+            metadata: {},
+            enabled: true,
+            status: "online",
+            targetDescription: "relay://example",
+            lastOnlineAt: null,
+            nextRetryAt: null,
+            error: null,
+          },
+        ],
+      };
+
+      const localClient: LocalDaemonClient = {
+        connect: vi.fn(async () => undefined),
+        close: vi.fn(async () => undefined),
+        getProvidersSnapshot: vi.fn(async () => ({
+          entries: [{ provider: "claude", enabled: true, status: "ready" }],
+        })),
+        invokePluginRpc: vi.fn(async () => ({})),
+        observePluginRpc: vi.fn(),
+        observeHosts: () => ({
+          ready: Promise.resolve({ ...directory, subscriptionId: "sub-1" }),
+          subscribe(observer) {
+            hostObserver = observer;
+            return () => undefined;
+          },
+          release: vi.fn(async () => undefined),
+        }),
+        openHostRoute: vi.fn(async (serverId) => `route-${serverId}`),
+        closeHostRoute: vi.fn(),
+        observeEvents: () => ({
+          subscribe: () => () => undefined,
+          release: vi.fn(async () => undefined),
+        }),
+      };
+
+      const transport = new PaseoRelayTransport({
+        bootstrapReader: async () => ({
+          listen: "127.0.0.1:6767",
+          localCredential: "fake",
+        }),
+        transientRetryBaseMs: 100,
+        reverseRpcTimeoutMs: 500,
+        clientFactory: {
+          createLocalClient: () => localClient,
+          createRemoteClient: (): RoutedDaemonClient => ({
+            connect: async () => undefined,
+            close: async () => undefined,
+            getProvidersSnapshot: async () => ({ entries: [] }),
+            invokePluginRpc: bInvokeMock,
+            observePluginRpc: (_pluginId, _method, input): PluginRpcSubscription => {
+              let observerRef:
+                | {
+                    snapshot(snapshot: { subscriptionId: string }): void;
+                    update(message: { type: string; payload?: unknown }): void;
+                    error?(error: unknown): void;
+                  }
+                | undefined;
+              const subId = `sub-b-${++bOpens}`;
+              const ready = new Promise<{ subscriptionId: string }>((resolve, reject) => {
+                queueMicrotask(() => {
+                  if (bRejectNext) {
+                    bRejectNext = false;
+                    const err = new Error("transient drop");
+                    observerRef?.error?.(err);
+                    reject(err);
+                    return;
+                  }
+                  const controller: MockChannelController = {
+                    input,
+                    pushEvent: (event) => {
+                      observerRef?.update({
+                        type: "plugin.rpc.event",
+                        payload: { subscriptionId: subId, event },
+                      });
+                    },
+                    closeWith: (error) => {
+                      observerRef?.update({
+                        type: "plugin.rpc.closed",
+                        payload: { subscriptionId: subId, ...(error ? { error } : {}) },
+                      });
+                    },
+                  };
+                  bChannels.push(controller);
+                  observerRef?.snapshot({ subscriptionId: subId });
+                  resolve({ subscriptionId: subId });
+                  controller.pushEvent({
+                    type: "welcome",
+                    serverId: "srv_B",
+                    label: "Host B",
+                    pluginVersion: "0.2.0",
+                    os: "linux",
+                    enabledProviders: ["claude"],
+                    excludedProviders: [],
+                    knownPeerIds: ["srv_A"],
+                  });
+                });
+              });
+              return {
+                ready,
+                subscribe(observer) {
+                  observerRef = observer;
+                  return () => {
+                    observerRef = undefined;
+                  };
+                },
+                release: async () => undefined,
+              };
+            },
+          }),
+        },
+      });
+
+      const reverseHandler = vi.fn(async () => ({
+        serverId: "srv_A",
+        records: [],
+        requestedSlots: [],
+      }));
+      transport.setReverseRpcHandler(reverseHandler);
+
+      await transport.start();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bChannels).toHaveLength(1);
+
+      const channelId = (bChannels[0].input as { channelId: string }).channelId;
+      bChannels[0].pushEvent({
+        type: "rpc_request",
+        callId: "spoof-1",
+        method: "mesh.digest",
+        input: { fromServerId: "srv_OTHER", records: [] },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bReplies).toHaveLength(1);
+      expect(bReplies[0].ok).toBe(false);
+      expect(bReplies[0].error).toContain("Sender mismatch");
+      expect(reverseHandler).not.toHaveBeenCalled();
+
+      const c1Abort = new AbortController();
+      const c1Events: SubscriptionEvent<typeof meshChannelStream>[] = [];
+      transport.handleMeshChannel(
+        {
+          channelId: "c1",
+          serverId: "srv_C",
+          label: "Host C",
+          pluginVersion: "0.2.0",
+          os: "linux",
+          enabledProviders: ["claude"],
+          excludedProviders: [],
+          knownPeerIds: ["srv_A"],
+        },
+        {
+          push: async (event) => {
+            c1Events.push(event);
+          },
+          signal: c1Abort.signal,
+        },
+      );
+
+      const timeoutPromise = expect(
+        transport.invoke("srv_C", "mesh.digest", {
+          fromServerId: "srv_A",
+          records: [],
+        }),
+      ).rejects.toThrow("timed out");
+      await vi.advanceTimersByTimeAsync(501);
+      await timeoutPromise;
+
+      const c2Abort = new AbortController();
+      const c2Events: SubscriptionEvent<typeof meshChannelStream>[] = [];
+      transport.handleMeshChannel(
+        {
+          channelId: "c2",
+          serverId: "srv_C",
+          label: "Host C",
+          pluginVersion: "0.2.0",
+          os: "linux",
+          enabledProviders: ["claude"],
+          excludedProviders: [],
+          knownPeerIds: ["srv_A"],
+        },
+        {
+          push: async (event) => {
+            c2Events.push(event);
+          },
+          signal: c2Abort.signal,
+        },
+      );
+
+      c1Abort.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      const peerCAfterRace = transport
+        .listPeers()
+        .find((p) => p.serverId === "srv_C");
+      expect(peerCAfterRace?.channelReady).toBe(true);
+      expect(peerCAfterRace?.linkDirection).toBe("inbound");
+
+      const abortedCallPromise = expect(
+        transport.invoke("srv_C", "mesh.digest", {
+          fromServerId: "srv_A",
+          records: [],
+        }),
+      ).rejects.toThrow("Inbound channel closed");
+      c2Abort.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      await abortedCallPromise;
+
+      const bInboundAbort = new AbortController();
+      const bInboundEvents: SubscriptionEvent<typeof meshChannelStream>[] = [];
+      transport.handleMeshChannel(
+        {
+          channelId: "b-in-1",
+          serverId: "srv_B",
+          label: "Host B",
+          pluginVersion: "0.2.0",
+          os: "linux",
+          enabledProviders: ["claude"],
+          excludedProviders: [],
+          knownPeerIds: ["srv_A"],
+        },
+        {
+          push: async (event) => {
+            bInboundEvents.push(event);
+          },
+          signal: bInboundAbort.signal,
+        },
+      );
+
+      expect(
+        transport.listPeers().find((p) => p.serverId === "srv_B")?.linkDirection,
+      ).toBe("both");
+
+      await transport.invoke("srv_B", "mesh.digest", {
+        fromServerId: "srv_A",
+        records: [],
+      });
+      expect(bInvokeMock).toHaveBeenCalledWith(
+        "paseo-auth-sync",
+        "mesh.digest",
+        expect.anything(),
+      );
+
+      bRejectNext = true;
+      bChannels[0].closeWith("Plugin reloaded");
+      await vi.advanceTimersByTimeAsync(1);
+
+      const peerBDowngraded = transport
+        .listPeers()
+        .find((p) => p.serverId === "srv_B");
+      expect(peerBDowngraded?.channelReady).toBe(true);
+      expect(peerBDowngraded?.linkDirection).toBe("inbound");
+
+      const reversePromise = transport.invoke<
+        { fromServerId: string; records: [] },
+        { serverId: string; records: []; requestedSlots: [] }
+      >("srv_B", "mesh.digest", { fromServerId: "srv_A", records: [] });
+      await vi.advanceTimersByTimeAsync(1);
+      const reqEvent = bInboundEvents.find((e) => e.type === "rpc_request");
+      expect(reqEvent).toBeDefined();
+      if (reqEvent && reqEvent.type === "rpc_request") {
+        expect(
+          transport.handleMeshReply({
+            channelId: "b-in-1",
+            callId: reqEvent.callId,
+            ok: true,
+            output: { serverId: "srv_B", records: [], requestedSlots: [] },
+          }),
+        ).toEqual({ accepted: true });
+      }
+      expect(await reversePromise).toEqual({
+        serverId: "srv_B",
+        records: [],
+        requestedSlots: [],
+      });
+
+      await vi.advanceTimersByTimeAsync(101);
+      await vi.advanceTimersByTimeAsync(201);
+      expect(bOpens).toBeGreaterThanOrEqual(3);
+      expect(
+        transport.listPeers().find((p) => p.serverId === "srv_B")?.linkDirection,
+      ).toBe("both");
+
+      hostObserver?.update({
+        type: "hosts.changed",
+        payload: {
+          directory: {
+            ...directory,
+            hosts: [],
+          },
+        },
+      });
+      bInboundAbort.abort();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.listPeers()).toHaveLength(0);
+      expect(channelId).toBeTruthy();
+
+      await transport.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
-describe("AuthSyncPluginEngine security and hook fail-open", () => {
+describe("AuthSyncPluginEngine security, hook fail-open, and notification debounce", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
+    vi.useRealTimers();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("enforces provider boundaries on mesh.pull, redacts UI status, and fails open on agent.open.before", async () => {
+  it("enforces provider boundaries on mesh.pull, redacts UI status, wires reverse RPC handler, and fails open on agent.open.before", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-engine-"));
     tempDirs.push(dir);
     const journal = new AuthJournal(join(dir, "journal.json"));
@@ -486,7 +950,8 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
         label: "Leader A",
         online: true,
         hasPlugin: true,
-        mutualHello: true,
+        channelReady: true,
+        linkDirection: "inbound",
         enabledProviders: ["claude"],
         excludedProviders: [],
         knownPeerIds: ["srv_B"],
@@ -507,6 +972,10 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
       return {};
     });
 
+    let registeredReverseHandler:
+      | ((fromServerId: string, method: "mesh.digest" | "mesh.pull" | "mesh.push" | "mesh.refresh", input: unknown) => Promise<unknown>)
+      | undefined;
+
     const transport: MeshTransport = {
       selfServerId: "srv_B",
       selfLabel: "Follower B",
@@ -520,6 +989,9 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
       invoke: invokeMock as MeshTransport["invoke"],
       onPeersChanged: () => () => undefined,
       onProvidersChanged: () => () => undefined,
+      setReverseRpcHandler: (handler) => {
+        registeredReverseHandler = handler;
+      },
     };
 
     const engine = new AuthSyncPluginEngine({
@@ -533,14 +1005,26 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
 
     await engine.start();
 
-    const pullResult = await engine.handleMeshPull({
-      fromServerId: "srv_A",
-      slots: [
-        { provider: "claude", slot: "default" },
-        { provider: "pi", slot: "zai" },
-      ],
-    });
+    expect(registeredReverseHandler).toBeDefined();
+    const pullResult = (await registeredReverseHandler!(
+      "srv_A",
+      "mesh.pull",
+      {
+        fromServerId: "srv_A",
+        slots: [
+          { provider: "claude", slot: "default" },
+          { provider: "pi", slot: "zai" },
+        ],
+      },
+    )) as { envelopes: AuthRecordEnvelope[] };
     expect(pullResult.envelopes.map((e) => e.meta.provider)).toEqual(["claude"]);
+
+    await expect(
+      registeredReverseHandler!("srv_B", "mesh.pull", {
+        fromServerId: "srv_A",
+        slots: [{ provider: "claude", slot: "default" }],
+      }),
+    ).rejects.toThrow("Sender mismatch");
 
     await expect(
       engine.handleMeshPull({
@@ -566,7 +1050,7 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
     await engine.stop();
   });
 
-  it("keeps follower journal generation unchanged on writeSlot failure and broadcasts hello when excludeProviders changes", async () => {
+  it("keeps follower journal generation unchanged on writeSlot failure and pushes local peer state when excludeProviders changes", async () => {
     const dir = await mkdtemp(join(tmpdir(), "paseo-follower-write-"));
     tempDirs.push(dir);
     const journal = new AuthJournal(join(dir, "journal.json"));
@@ -606,27 +1090,29 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
     };
 
     const notificationsSend = vi.fn(async () => ({ status: "sent" }));
-    const broadcastHello = vi.fn(async () => undefined);
+    const updateLocalPeerState = vi.fn(async () => undefined);
     const peers: PeerDescriptor[] = [
       {
         serverId: "srv_A",
         label: "Leader A",
         online: true,
         hasPlugin: true,
-        mutualHello: true,
+        channelReady: true,
+        linkDirection: "outbound",
         inHostDirectory: true,
         enabledProviders: ["claude"],
         excludedProviders: [],
         knownPeerIds: ["srv_B"],
       },
       {
-        serverId: "srv_UNCONFIGURED",
-        label: "Inbound Only",
-        online: false,
+        serverId: "srv_INBOUND",
+        label: "Inbound Peer",
+        online: true,
         hasPlugin: true,
-        mutualHello: false,
+        channelReady: true,
+        linkDirection: "inbound",
         inHostDirectory: false,
-        enabledProviders: [],
+        enabledProviders: ["claude"],
         excludedProviders: [],
         knownPeerIds: ["srv_B"],
       },
@@ -649,7 +1135,7 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
       }) as MeshTransport["invoke"],
       onPeersChanged: () => () => undefined,
       onProvidersChanged: () => () => undefined,
-      broadcastHello,
+      updateLocalPeerState,
     };
 
     const engine = new AuthSyncPluginEngine({
@@ -661,16 +1147,7 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
     });
 
     await engine.start();
-
-    const helloReply = await engine.handleMeshHello({
-      serverId: "srv_A",
-      label: "Leader A",
-      pluginVersion: "0.1.0",
-      os: "linux",
-      excludedProviders: [],
-      knownPeerIds: ["srv_B"],
-    });
-    expect(helloReply.knownPeerIds).toEqual(["srv_A"]);
+    expect(updateLocalPeerState).toHaveBeenCalledTimes(1);
 
     const gen2Payload = {
       claudeAiOauth: {
@@ -723,18 +1200,511 @@ describe("AuthSyncPluginEngine security and hook fail-open", () => {
     expect(retryPush.results[0].decision).toBe("apply");
     expect(journal.getMeta("claude", "default")?.generation).toBe(2);
 
+    updateLocalPeerState.mockClear();
     engine.updateSettings({
       ...DEFAULT_AUTH_SYNC_SETTINGS,
       excludeProviders: ["claude"],
     });
-    expect(broadcastHello).toHaveBeenCalledTimes(1);
+    expect(updateLocalPeerState).toHaveBeenCalledTimes(1);
+    expect(updateLocalPeerState).toHaveBeenCalledWith({
+      enabledProviders: ["claude"],
+      excludedProviders: ["claude"],
+    });
 
     engine.updateSettings({
       ...DEFAULT_AUTH_SYNC_SETTINGS,
       excludeProviders: ["claude"],
     });
-    expect(broadcastHello).toHaveBeenCalledTimes(1);
+    expect(updateLocalPeerState).toHaveBeenCalledTimes(1);
 
     await engine.stop();
+  });
+
+  it("debounces incomplete-mesh notifications and cancels when peer connects in time", async () => {
+    vi.useFakeTimers();
+    const dir = await mkdtemp(join(tmpdir(), "paseo-debounce-"));
+    tempDirs.push(dir);
+    const journal = new AuthJournal(join(dir, "journal.json"));
+
+    let peerListener: (() => void) | undefined;
+    const peers: PeerDescriptor[] = [
+      {
+        serverId: "srv_B",
+        label: "Host B",
+        online: true,
+        hasPlugin: true,
+        channelReady: true,
+        linkDirection: "outbound",
+        inHostDirectory: true,
+        enabledProviders: ["claude"],
+        excludedProviders: [],
+        knownPeerIds: ["srv_A", "srv_C"],
+      },
+    ];
+    const notificationsSend = vi.fn(async () => ({ status: "sent" }));
+
+    const transport: MeshTransport = {
+      selfServerId: "srv_A",
+      selfLabel: "Host A",
+      start: async () => undefined,
+      stop: async () => undefined,
+      listPeers: () => peers,
+      listLocalProviders: async () => [
+        { id: "claude", enabled: true, status: "ready" },
+      ],
+      invoke: (async () => ({ serverId: "srv_B", records: [], requestedSlots: [] })) as MeshTransport["invoke"],
+      onPeersChanged: (listener) => {
+        peerListener = listener;
+        return () => {
+          peerListener = undefined;
+        };
+      },
+      onProvidersChanged: () => () => undefined,
+    };
+
+    const engine = new AuthSyncPluginEngine({
+      transport,
+      adapters: new AdapterRegistry([new FakeAdapter("claude")]),
+      journal,
+      notifications: { send: notificationsSend },
+      incompleteMeshNotifyDelayMs: 5_000,
+    });
+
+    await engine.start();
+    peerListener?.();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(notificationsSend).not.toHaveBeenCalled();
+
+    peers.push({
+      serverId: "srv_C",
+      label: "Host C",
+      online: true,
+      hasPlugin: true,
+      channelReady: true,
+      linkDirection: "inbound",
+      inHostDirectory: false,
+      enabledProviders: ["claude"],
+      excludedProviders: [],
+      knownPeerIds: ["srv_A", "srv_B"],
+    });
+    peerListener?.();
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(notificationsSend).not.toHaveBeenCalled();
+
+    peers[0].knownPeerIds = ["srv_A", "srv_C", "srv_D"];
+    peerListener?.();
+
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(notificationsSend).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(notificationsSend).toHaveBeenCalledTimes(1);
+    expect(notificationsSend).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "incomplete-mesh:srv_D" }),
+    );
+
+    await engine.stop();
+  });
+});
+
+describe("3-node one-link-per-pair mesh integration (A->B, A->C, B->C)", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("converges election, reverse refresh, reverse push, and peer_state updates over one-way links", async () => {
+    interface NodeRecord {
+      serverId: string;
+      label: string;
+      adapter: FakeAdapter;
+      journal: AuthJournal;
+      transport: PaseoRelayTransport;
+      engine: AuthSyncPluginEngine;
+      outboundTargets: string[];
+    }
+
+    let nowMs = 10_000;
+    const nodes = new Map<string, NodeRecord>();
+    const dir = await mkdtemp(join(tmpdir(), "paseo-3node-"));
+    tempDirs.push(dir);
+
+    let channelOpenCount = 0;
+
+    const createNode = (
+      serverId: string,
+      label: string,
+      outboundTargets: string[],
+    ): NodeRecord => {
+      const adapter = new FakeAdapter("claude");
+      const journal = new AuthJournal(join(dir, `${serverId}.json`));
+
+      const localClient: LocalDaemonClient = {
+        connect: async () => undefined,
+        close: async () => undefined,
+        getProvidersSnapshot: async () => ({
+          entries: [{ provider: "claude", enabled: true, status: "ready" }],
+        }),
+        invokePluginRpc: async () => ({}),
+        observePluginRpc: () => {
+          throw new Error("Local observePluginRpc unused");
+        },
+        observeHosts: () => {
+          const directory: HostDirectory = {
+            self: { serverId, label },
+            hosts: outboundTargets.map((targetId) => ({
+              registrationId: `reg-${targetId}`,
+              serverId: targetId,
+              label: `Host ${targetId}`,
+              source: { id: "manual", key: targetId },
+              metadata: {},
+              enabled: true,
+              status: "online",
+              targetDescription: `relay://${targetId}`,
+              lastOnlineAt: null,
+              nextRetryAt: null,
+              error: null,
+            })),
+          };
+          return {
+            ready: Promise.resolve({ ...directory, subscriptionId: `hosts-${serverId}` }),
+            subscribe: () => () => undefined,
+            release: async () => undefined,
+          };
+        },
+        openHostRoute: async (targetId) => `route-${serverId}-${targetId}`,
+        closeHostRoute: () => undefined,
+        observeEvents: () => ({
+          subscribe: () => () => undefined,
+          release: async () => undefined,
+        }),
+      };
+
+      const transport = new PaseoRelayTransport({
+        paseoHome: join(dir, `home-${serverId}`),
+        bootstrapReader: async () => ({
+          listen: "127.0.0.1:6767",
+          localCredential: "cred",
+        }),
+        clientFactory: {
+          createLocalClient: () => localClient,
+          createRemoteClient: (_local, targetServerId): RoutedDaemonClient => {
+            const channelControllers: AbortController[] = [];
+            return {
+              connect: async () => undefined,
+              close: async () => {
+                for (const ctrl of channelControllers) {
+                  ctrl.abort();
+                }
+              },
+              getProvidersSnapshot: async () => ({
+                entries: [{ provider: "claude", enabled: true, status: "ready" }],
+              }),
+              invokePluginRpc: async (_pluginId, method, input) => {
+                const target = nodes.get(targetServerId);
+                if (!target) {
+                  throw new Error(`Unknown target ${targetServerId}`);
+                }
+                if (method === "mesh.peer_state") {
+                  return target.transport.handleMeshPeerState(
+                    input as Parameters<PaseoRelayTransport["handleMeshPeerState"]>[0],
+                  );
+                }
+                if (method === "mesh.reply") {
+                  return target.transport.handleMeshReply(
+                    input as Parameters<PaseoRelayTransport["handleMeshReply"]>[0],
+                  );
+                }
+                if (method === "mesh.digest") {
+                  return target.engine.handleMeshDigest(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshDigest"]>[0],
+                  );
+                }
+                if (method === "mesh.pull") {
+                  return target.engine.handleMeshPull(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshPull"]>[0],
+                  );
+                }
+                if (method === "mesh.push") {
+                  return target.engine.handleMeshPush(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshPush"]>[0],
+                  );
+                }
+                if (method === "mesh.refresh") {
+                  return target.engine.handleMeshRefresh(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshRefresh"]>[0],
+                  );
+                }
+                throw new Error(`Unsupported RPC ${method}`);
+              },
+              observePluginRpc: (_pluginId, method, input): PluginRpcSubscription => {
+                expect(method).toBe("mesh.channel");
+                channelOpenCount += 1;
+                const abortCtrl = new AbortController();
+                channelControllers.push(abortCtrl);
+                const subId = `sub-${serverId}-${targetServerId}-${channelOpenCount}`;
+                let observerRef:
+                  | {
+                      snapshot(snapshot: { subscriptionId: string }): void;
+                      update(message: { type: string; payload?: unknown }): void;
+                      error?(error: unknown): void;
+                    }
+                  | undefined;
+
+                const ready = new Promise<{ subscriptionId: string }>((resolve, reject) => {
+                  queueMicrotask(() => {
+                    const target = nodes.get(targetServerId);
+                    if (!target) {
+                      const err = new Error(`Target ${targetServerId} unavailable`);
+                      observerRef?.error?.(err);
+                      reject(err);
+                      return;
+                    }
+                    try {
+                      target.transport.handleMeshChannel(
+                        input as Parameters<PaseoRelayTransport["handleMeshChannel"]>[0],
+                        {
+                          push: async (event) => {
+                            if (abortCtrl.signal.aborted) return;
+                            observerRef?.update({
+                              type: "plugin.rpc.event",
+                              payload: { subscriptionId: subId, event },
+                            });
+                          },
+                          signal: abortCtrl.signal,
+                        },
+                      );
+                      observerRef?.snapshot({ subscriptionId: subId });
+                      resolve({ subscriptionId: subId });
+                    } catch (err) {
+                      observerRef?.error?.(err);
+                      reject(err);
+                    }
+                  });
+                });
+
+                return {
+                  ready,
+                  subscribe(observer) {
+                    observerRef = observer;
+                    return () => {
+                      observerRef = undefined;
+                    };
+                  },
+                  release: async () => {
+                    abortCtrl.abort();
+                  },
+                };
+              },
+            };
+          },
+        },
+      });
+
+      const engine = new AuthSyncPluginEngine({
+        transport,
+        adapters: new AdapterRegistry([adapter]),
+        journal,
+        now: () => nowMs,
+        initialSettings: {
+          ...DEFAULT_AUTH_SYNC_SETTINGS,
+          leaderSettleSeconds: 0,
+        },
+      });
+
+      const record: NodeRecord = {
+        serverId,
+        label,
+        adapter,
+        journal,
+        transport,
+        engine,
+        outboundTargets,
+      };
+      nodes.set(serverId, record);
+      return record;
+    };
+
+    const nodeA = createNode("srv_A", "Host A", ["srv_B", "srv_C"]);
+    const nodeB = createNode("srv_B", "Host B", ["srv_C"]);
+    const nodeC = createNode("srv_C", "Host C", []);
+
+    const gen1Payload = {
+      claudeAiOauth: {
+        accessToken: "acc-gen-1",
+        refreshToken: "ref-gen-1",
+        expiresAt: nowMs + 60_000,
+      },
+    };
+    nodeA.adapter.records = [
+      {
+        meta: {
+          provider: "claude",
+          slot: "default",
+          kind: "oauth",
+          generation: 1,
+          updatedAtMs: nowMs,
+          expiresAtMs: nowMs + 60_000,
+          hasRefreshToken: true,
+          originServerId: "srv_A",
+          accountFingerprint: "fp-shared",
+          payloadHash: hashPayload(gen1Payload),
+          source: "login",
+        },
+        payload: gen1Payload,
+      },
+    ];
+
+    nodeA.adapter.onRefresh = async (current) => {
+      const nextPayload = {
+        claudeAiOauth: {
+          accessToken: "acc-gen-2",
+          refreshToken: "ref-gen-2",
+          expiresAt: nowMs + 3_600_000,
+        },
+      };
+      return {
+        meta: {
+          ...current.meta,
+          generation: current.meta.generation + 1,
+          updatedAtMs: nowMs,
+          expiresAtMs: nowMs + 3_600_000,
+          originServerId: "srv_A",
+          payloadHash: hashPayload(nextPayload),
+          source: "refresh",
+        },
+        payload: nextPayload,
+      };
+    };
+
+    try {
+      await nodeC.engine.start();
+      await nodeB.engine.start();
+      await nodeA.engine.start();
+
+      await waitForCondition(() => {
+        const sA = nodeA.engine.getUiStatus();
+        const sB = nodeB.engine.getUiStatus();
+        const sC = nodeC.engine.getUiStatus();
+        return (
+          sA.peers.filter((p) => p.channelReady).length === 2 &&
+          sB.peers.filter((p) => p.channelReady).length === 2 &&
+          sC.peers.filter((p) => p.channelReady).length === 2 &&
+          nodeB.journal.getMeta("claude", "default")?.generation === 1 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 1
+        );
+      });
+
+      const statusA = nodeA.engine.getUiStatus();
+      const statusB = nodeB.engine.getUiStatus();
+      const statusC = nodeC.engine.getUiStatus();
+
+      expect(statusA.incompleteMeshPeers).toEqual([]);
+      expect(statusB.incompleteMeshPeers).toEqual([]);
+      expect(statusC.incompleteMeshPeers).toEqual([]);
+
+      expect(statusA.peers.map((p) => [p.serverId, p.linkDirection])).toEqual([
+        ["srv_B", "outbound"],
+        ["srv_C", "outbound"],
+      ]);
+      expect(statusB.peers.map((p) => [p.serverId, p.linkDirection])).toEqual([
+        ["srv_A", "inbound"],
+        ["srv_C", "outbound"],
+      ]);
+      expect(statusC.peers.map((p) => [p.serverId, p.linkDirection])).toEqual([
+        ["srv_A", "inbound"],
+        ["srv_B", "inbound"],
+      ]);
+
+      expect(statusA.providers[0].leaderServerId).toBe("srv_A");
+      expect(statusB.providers[0].leaderServerId).toBe("srv_A");
+      expect(statusC.providers[0].leaderServerId).toBe("srv_A");
+
+      const refreshResult = await nodeC.engine.handleUiRefreshNow({
+        provider: "claude",
+        slot: "default",
+      });
+      expect(refreshResult.ok).toBe(true);
+      expect(refreshResult.status).toBe("refreshed");
+
+      await waitForCondition(
+        () =>
+          nodeA.journal.getMeta("claude", "default")?.generation === 2 &&
+          nodeB.journal.getMeta("claude", "default")?.generation === 2 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 2,
+      );
+
+      const gen3Payload = {
+        claudeAiOauth: {
+          accessToken: "acc-gen-3-b",
+          refreshToken: "ref-gen-3-b",
+          expiresAt: nowMs + 7_200_000,
+        },
+      };
+      await nodeB.adapter.writeSlot({
+        meta: {
+          provider: "claude",
+          slot: "default",
+          kind: "oauth",
+          generation: 3,
+          updatedAtMs: nowMs + 100,
+          expiresAtMs: nowMs + 7_200_000,
+          hasRefreshToken: true,
+          originServerId: "srv_B",
+          accountFingerprint: "fp-shared",
+          payloadHash: hashPayload(gen3Payload),
+          source: "login",
+        },
+        payload: gen3Payload,
+      });
+
+      const pushResult = await nodeB.engine.handleUiPushLocal({
+        provider: "claude",
+        slot: "default",
+      });
+      expect(pushResult.ok).toBe(true);
+      expect(pushResult.pushedPeers).toBe(2);
+
+      await waitForCondition(
+        () =>
+          nodeA.journal.getMeta("claude", "default")?.generation === 3 &&
+          nodeB.journal.getMeta("claude", "default")?.generation === 3 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 3,
+      );
+
+      const opensBeforeExclude = channelOpenCount;
+      nodeA.engine.updateSettings({
+        ...DEFAULT_AUTH_SYNC_SETTINGS,
+        leaderSettleSeconds: 0,
+        excludeProviders: ["claude"],
+      });
+
+      await waitForCondition(
+        () =>
+          nodeB.engine.getUiStatus().providers[0].leaderServerId === "srv_B" &&
+          nodeC.engine.getUiStatus().providers[0].leaderServerId === "srv_B",
+      );
+      expect(channelOpenCount).toBe(opensBeforeExclude);
+      expect(nodeB.engine.getUiStatus().providers[0].memberServerIds).toEqual([
+        "srv_B",
+        "srv_C",
+      ]);
+      expect(nodeC.engine.getUiStatus().providers[0].memberServerIds).toEqual([
+        "srv_B",
+        "srv_C",
+      ]);
+    } finally {
+      await Promise.allSettled([
+        nodeA.engine.stop(),
+        nodeB.engine.stop(),
+        nodeC.engine.stop(),
+      ]);
+    }
   });
 });

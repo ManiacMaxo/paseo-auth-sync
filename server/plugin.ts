@@ -1,14 +1,14 @@
-import { platform } from "node:os";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type {
-  meshDigestRpc,
-  meshHelloRpc,
-  meshPullRpc,
-  meshPushRpc,
-  meshRefreshRpc,
-  uiPushLocalRpc,
-  uiRefreshNowRpc,
-  uiSyncNowRpc,
+import {
+  MESH_SYNC_RPCS,
+  type MeshSyncRpcMethod,
+  type meshDigestRpc,
+  type meshPullRpc,
+  type meshPushRpc,
+  type meshRefreshRpc,
+  type uiPushLocalRpc,
+  type uiRefreshNowRpc,
+  type uiSyncNowRpc,
 } from "../shared/contracts";
 import {
   type AuthSyncSettings,
@@ -71,6 +71,7 @@ export interface AuthSyncPluginEngineOptions {
   now?: () => number;
   hookRefreshTimeoutMs?: number;
   hookWakeWaitTimeoutMs?: number;
+  incompleteMeshNotifyDelayMs?: number;
 }
 
 export class AuthSyncPluginEngine {
@@ -82,11 +83,13 @@ export class AuthSyncPluginEngine {
   private readonly now: () => number;
   private readonly hookRefreshTimeoutMs: number;
   private readonly hookWakeWaitTimeoutMs: number;
+  private readonly incompleteMeshNotifyDelayMs: number;
   private readonly scheduler: RefreshScheduler;
   private readonly wakeMonitor: WakeMonitor;
   private readonly watcher: CredentialWatcher;
   private readonly statusListeners = new Set<(snapshot: UiStatusSnapshot) => void>();
   private readonly notifiedMissingPeers = new Set<string>();
+  private readonly incompleteMeshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly syncedMutualPeers = new Set<string>();
   private settings: AuthSyncSettings;
   private localEnabledProviders: string[] = [];
@@ -104,6 +107,8 @@ export class AuthSyncPluginEngine {
     this.now = options.now ?? (() => Date.now());
     this.hookRefreshTimeoutMs = options.hookRefreshTimeoutMs ?? 15_000;
     this.hookWakeWaitTimeoutMs = options.hookWakeWaitTimeoutMs ?? 10_000;
+    this.incompleteMeshNotifyDelayMs =
+      options.incompleteMeshNotifyDelayMs ?? 10_000;
     this.settings = options.initialSettings ?? DEFAULT_AUTH_SYNC_SETTINGS;
 
     this.scheduler = new RefreshScheduler({
@@ -171,15 +176,22 @@ export class AuthSyncPluginEngine {
   async start(): Promise<void> {
     this.stopped = false;
     await this.journal.load();
+    this.transport.setReverseRpcHandler?.((fromServerId, method, input) =>
+      this.handleReverseRpc(fromServerId, method, input),
+    );
     await this.transport.start();
     await this.refreshLocalProviders();
+    await this.pushLocalPeerStateToTransport();
     await this.seedLocalAdapters();
 
     this.unsubPeers = this.transport.onPeersChanged(() => {
       this.handleTopologyChange();
     });
     this.unsubProviders = this.transport.onProvidersChanged(() => {
-      void this.refreshLocalProviders().then(() => this.handleTopologyChange());
+      void this.refreshLocalProviders().then(async () => {
+        await this.pushLocalPeerStateToTransport();
+        this.handleTopologyChange();
+      });
     });
 
     this.wakeMonitor.start();
@@ -193,6 +205,10 @@ export class AuthSyncPluginEngine {
     this.wakeMonitor.stop();
     this.watcher.stop();
     this.scheduler.stop();
+    for (const timer of this.incompleteMeshTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.incompleteMeshTimers.clear();
     if (this.antiEntropyTimer !== null) {
       clearInterval(this.antiEntropyTimer);
       this.antiEntropyTimer = null;
@@ -212,6 +228,7 @@ export class AuthSyncPluginEngine {
     const antiEntropyChanged =
       nextSettings.antiEntropyIntervalSeconds !==
       this.settings.antiEntropyIntervalSeconds;
+    const enabledChanged = nextSettings.enabled !== this.settings.enabled;
     const prevExcluded = [...this.settings.excludeProviders].sort(compareAscii);
     const nextExcluded = [...nextSettings.excludeProviders].sort(compareAscii);
     const excludeChanged =
@@ -226,8 +243,8 @@ export class AuthSyncPluginEngine {
     if (antiEntropyChanged && !this.stopped) {
       this.startAntiEntropyTimer();
     }
-    if (excludeChanged && !this.stopped) {
-      void this.transport.broadcastHello?.();
+    if ((excludeChanged || enabledChanged) && !this.stopped) {
+      void this.pushLocalPeerStateToTransport();
     }
     this.scheduler.noteLeadershipSnapshot(this.adapters.providerIds());
     this.scheduler.rescheduleAll();
@@ -303,24 +320,116 @@ export class AuthSyncPluginEngine {
     return this.getProviderLeader(providerId) === selfId;
   }
 
+  private async pushLocalPeerStateToTransport(): Promise<void> {
+    if (this.stopped) return;
+    const enabledProviders = this.settings.enabled
+      ? this.localEnabledProviders.filter((id) => {
+          const adapter = this.adapters.get(id);
+          return Boolean(adapter && !adapter.isSuppressed(this.env));
+        })
+      : [];
+    const excludedProviders = [...this.settings.excludeProviders].sort(compareAscii);
+    await this.transport.updateLocalPeerState?.({
+      enabledProviders,
+      excludedProviders,
+    });
+  }
+
+  private async handleReverseRpc(
+    fromServerId: string,
+    method: MeshSyncRpcMethod,
+    input: unknown,
+  ): Promise<unknown> {
+    switch (method) {
+      case "mesh.digest": {
+        const parsed = MESH_SYNC_RPCS["mesh.digest"].input.parse(input);
+        if (parsed.fromServerId !== fromServerId) {
+          throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
+        }
+        return this.handleMeshDigest(parsed);
+      }
+      case "mesh.pull": {
+        const parsed = MESH_SYNC_RPCS["mesh.pull"].input.parse(input);
+        if (parsed.fromServerId !== fromServerId) {
+          throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
+        }
+        return this.handleMeshPull(parsed);
+      }
+      case "mesh.push": {
+        const parsed = MESH_SYNC_RPCS["mesh.push"].input.parse(input);
+        if (parsed.fromServerId !== fromServerId) {
+          throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
+        }
+        return this.handleMeshPush(parsed);
+      }
+      case "mesh.refresh": {
+        const parsed = MESH_SYNC_RPCS["mesh.refresh"].input.parse(input);
+        if (parsed.fromServerId !== fromServerId) {
+          throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
+        }
+        return this.handleMeshRefresh(parsed);
+      }
+    }
+  }
+
+  private sendIncompleteMeshNotification(missingId: string): Promise<void> {
+    return this.sendNotification({
+      title: "Incomplete Paseo auth sync mesh",
+      body: `Peer ${missingId} is visible through another host but has no direct link in either direction.`,
+      key: `incomplete-mesh:${missingId}`,
+    });
+  }
+
   private handleTopologyChange(): void {
     const peers = this.transport.listPeers();
     const report = detectIncompleteMesh(this.transport.selfServerId, peers);
-    for (const missingId of report.missingDirectPeers) {
-      if (!this.notifiedMissingPeers.has(missingId)) {
-        this.notifiedMissingPeers.add(missingId);
-        void this.sendNotification({
-          title: "Incomplete Paseo auth sync mesh",
-          body: `Peer ${missingId} is visible through another host but has no direct link to this host.`,
-          key: `incomplete-mesh:${missingId}`,
-        });
+    const missingSet = new Set(report.missingDirectPeers);
+
+    for (const [id, timer] of this.incompleteMeshTimers.entries()) {
+      if (!missingSet.has(id)) {
+        clearTimeout(timer);
+        this.incompleteMeshTimers.delete(id);
       }
+    }
+    for (const id of [...this.notifiedMissingPeers]) {
+      if (!missingSet.has(id)) {
+        this.notifiedMissingPeers.delete(id);
+      }
+    }
+
+    for (const missingId of report.missingDirectPeers) {
+      if (this.notifiedMissingPeers.has(missingId)) continue;
+      if (this.incompleteMeshNotifyDelayMs <= 0) {
+        this.notifiedMissingPeers.add(missingId);
+        void this.sendIncompleteMeshNotification(missingId);
+        continue;
+      }
+      if (this.incompleteMeshTimers.has(missingId)) continue;
+      const timer = setTimeout(() => {
+        this.incompleteMeshTimers.delete(missingId);
+        if (this.stopped) return;
+        const latest = detectIncompleteMesh(
+          this.transport.selfServerId,
+          this.transport.listPeers(),
+        );
+        if (
+          latest.missingDirectPeers.includes(missingId) &&
+          !this.notifiedMissingPeers.has(missingId)
+        ) {
+          this.notifiedMissingPeers.add(missingId);
+          void this.sendIncompleteMeshNotification(missingId);
+        }
+      }, this.incompleteMeshNotifyDelayMs);
+      if (typeof timer === "object" && "unref" in timer) {
+        timer.unref();
+      }
+      this.incompleteMeshTimers.set(missingId, timer);
     }
 
     const activeMutualIds = new Set<string>();
     const newlyConnectedPeers: PeerDescriptor[] = [];
     for (const peer of peers) {
-      if (peer.online && peer.hasPlugin && peer.mutualHello) {
+      if (peer.online && peer.hasPlugin && peer.channelReady) {
         activeMutualIds.add(peer.serverId);
         if (!this.syncedMutualPeers.has(peer.serverId)) {
           this.syncedMutualPeers.add(peer.serverId);
@@ -527,7 +636,7 @@ export class AuthSyncPluginEngine {
     const peer = this.transport
       .listPeers()
       .find((entry) => entry.serverId === serverId);
-    if (!peer || !peer.online || !peer.hasPlugin || !peer.mutualHello) {
+    if (!peer || !peer.online || !peer.hasPlugin || !peer.channelReady) {
       return null;
     }
     return peer;
@@ -553,7 +662,7 @@ export class AuthSyncPluginEngine {
   ): Promise<number> {
     const { provider } = envelope.meta;
     const peers = this.transport.listPeers().filter((peer) => {
-      if (!peer.online || !peer.hasPlugin || !peer.mutualHello) return false;
+      if (!peer.online || !peer.hasPlugin || !peer.channelReady) return false;
       if (!peer.enabledProviders.includes(provider)) return false;
       if (peer.excludedProviders?.includes(provider)) return false;
       return true;
@@ -594,7 +703,7 @@ export class AuthSyncPluginEngine {
 
     const peers = this.transport
       .listPeers()
-      .filter((peer) => peer.online && peer.hasPlugin && peer.mutualHello);
+      .filter((peer) => peer.online && peer.hasPlugin && peer.channelReady);
 
     let syncedPeers = 0;
     let updatedSlots = 0;
@@ -718,34 +827,6 @@ export class AuthSyncPluginEngine {
       return afterEntry.envelope;
     }
     return null;
-  }
-
-  async handleMeshHello(
-    input: RpcInput<typeof meshHelloRpc>,
-  ): Promise<RpcOutput<typeof meshHelloRpc>> {
-    this.transport.recordInboundHello?.({
-      serverId: input.serverId,
-      label: input.label,
-      excludedProviders: input.excludedProviders,
-      knownPeerIds: input.knownPeerIds,
-    });
-    this.handleTopologyChange();
-
-    const knownPeerIds = this.transport
-      .listPeers()
-      .filter((peer) => peer.inHostDirectory !== false)
-      .map((peer) => peer.serverId)
-      .filter((id) => id && id !== this.transport.selfServerId)
-      .sort(compareAscii);
-
-    return {
-      serverId: this.transport.selfServerId,
-      label: this.transport.selfLabel,
-      pluginVersion: PLUGIN_VERSION,
-      os: platform(),
-      excludedProviders: [...this.settings.excludeProviders],
-      knownPeerIds,
-    };
   }
 
   async handleMeshDigest(
@@ -1092,7 +1173,7 @@ export class AuthSyncPluginEngine {
           status = "offline";
         } else if (!peer.hasPlugin) {
           status = "no_plugin";
-        } else if (missing.length > 0 || !peer.mutualHello) {
+        } else if (missing.length > 0 || !peer.channelReady) {
           status = "incomplete_mesh";
         } else {
           status = "online";
@@ -1103,7 +1184,8 @@ export class AuthSyncPluginEngine {
           status,
           online: peer.online,
           hasPlugin: peer.hasPlugin,
-          mutualHello: peer.mutualHello,
+          channelReady: peer.channelReady,
+          linkDirection: peer.linkDirection,
           enabledProviders: [...peer.enabledProviders].sort(compareAscii),
           missingDirectPeers: missing,
         };

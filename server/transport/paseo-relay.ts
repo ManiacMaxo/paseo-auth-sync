@@ -4,19 +4,49 @@ import { platform } from "node:os";
 import { join } from "node:path";
 import type { HostDirectory, HostSummary } from "@getpaseo/client";
 import { createHostChannelTransport, createHostClient } from "@getpaseo/client/node";
-import { PLUGIN_ID, PLUGIN_VERSION } from "../../shared/types";
+import type {
+  RpcInput,
+  RpcOutput,
+  SubscriptionEvent,
+  SubscriptionInput,
+} from "@getpaseo/plugin";
+import {
+  MESH_SYNC_RPCS,
+  MeshChannelEventSchema,
+  type MeshSyncRpcMethod,
+  type meshChannelStream,
+  type meshPeerStateRpc,
+  type meshReplyRpc,
+} from "../../shared/contracts";
+import {
+  PLUGIN_ID,
+  PLUGIN_VERSION,
+  type PeerLinkDirection,
+} from "../../shared/types";
 import { resolvePaseoHome } from "../journal";
 import { redactError } from "../redact";
+import { compareAscii } from "../election";
 import {
   type MeshTransport,
   type PeerDescriptor,
   type ProviderSnapshotEntry,
+  type ReverseRpcHandler,
   isProviderActiveInSnapshot,
 } from "./interface";
 
 export interface LocalBootstrapInfo {
   listen: string;
   localCredential: string;
+}
+
+export interface PluginRpcSubscription {
+  readonly ready: Promise<{ subscriptionId: string }>;
+  subscribe(observer: {
+    snapshot(snapshot: { subscriptionId: string }): void;
+    update(message: { type: string; payload?: unknown }): void;
+    error?(error: unknown): void;
+  }): () => void;
+  release(): Promise<void>;
 }
 
 export interface RoutedDaemonClient {
@@ -26,6 +56,14 @@ export interface RoutedDaemonClient {
     entries: Array<{ provider: string; enabled?: boolean; status: string }>;
   }>;
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
+  observePluginRpc(
+    pluginId: string,
+    method: string,
+    input: unknown,
+  ): PluginRpcSubscription;
+  subscribeConnectionStatus?(
+    listener: (state: { status: string; reason?: string }) => void,
+  ): () => void;
 }
 
 export interface LocalDaemonClient extends RoutedDaemonClient {
@@ -67,6 +105,9 @@ export interface PaseoRelayTransportOptions {
   bootstrapReader?: (paseoHome: string) => Promise<LocalBootstrapInfo>;
   clientFactory?: PaseoRelayClientFactory;
   noPluginRetryBaseMs?: number;
+  transientRetryBaseMs?: number;
+  reverseRpcTimeoutMs?: number;
+  welcomeTimeoutMs?: number;
 }
 
 export async function readLocalPaseoBootstrap(
@@ -141,31 +182,49 @@ function isPluginUnavailableError(error: unknown): boolean {
   );
 }
 
-interface PooledPeerState {
-  serverId: string;
-  label: string;
-  online: boolean;
-  hasPlugin: boolean;
+interface OutboundLinkState {
   inHostDirectory: boolean;
-  outboundHelloOk: boolean;
-  inboundHelloOk: boolean;
-  enabledProviders: string[];
-  excludedProviders: string[];
-  knownPeerIds: string[];
+  hostOnline: boolean;
   client: RoutedDaemonClient | null;
   routeId: string | null;
+  channelId: string | null;
+  channelSub: PluginRpcSubscription | null;
+  channelUnsub: (() => void) | null;
+  statusUnsub: (() => void) | null;
+  welcomeReceived: boolean;
   connecting: Promise<void> | null;
-  noPluginRetries: number;
+  probing: Promise<void> | null;
+  rejectPendingWelcome: ((error: Error) => void) | null;
+  retryKind: "none" | "no_plugin" | "transient";
+  retryAttempts: number;
   retryTimer: ReturnType<typeof setTimeout> | null;
 }
 
-interface HelloWirePayload {
+interface InboundLinkState {
+  channelId: string;
+  push: (event: SubscriptionEvent<typeof meshChannelStream>) => Promise<void>;
+  signal: AbortSignal;
+}
+
+interface UnifiedPeerState {
   serverId: string;
   label: string;
-  pluginVersion: string;
-  os: string;
+  hasPlugin: boolean;
+  enabledProviders: string[];
   excludedProviders: string[];
   knownPeerIds: string[];
+  outbound: OutboundLinkState;
+  inbound: InboundLinkState | null;
+  lastSentStateSig: string | null;
+}
+
+interface PendingReverseCall {
+  channelId: string;
+  serverId: string;
+  method: MeshSyncRpcMethod;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export class PaseoRelayTransport implements MeshTransport {
@@ -174,14 +233,22 @@ export class PaseoRelayTransport implements MeshTransport {
   private readonly bootstrapReader: (paseoHome: string) => Promise<LocalBootstrapInfo>;
   private readonly clientFactory: PaseoRelayClientFactory;
   private readonly noPluginRetryBaseMs: number;
+  private readonly transientRetryBaseMs: number;
+  private readonly reverseRpcTimeoutMs: number;
+  private readonly welcomeTimeoutMs: number;
   private localClient: LocalDaemonClient | null = null;
   private hostsSub: { release(): Promise<void> } | null = null;
   private hostsUnsub: (() => void) | null = null;
   private eventsSub: { release(): Promise<void> } | null = null;
   private eventsUnsub: (() => void) | null = null;
-  private readonly peers = new Map<string, PooledPeerState>();
+  private readonly peers = new Map<string, UnifiedPeerState>();
+  private readonly pendingReverseCalls = new Map<string, PendingReverseCall>();
   private readonly peerListeners = new Set<() => void>();
   private readonly providerListeners = new Set<() => void>();
+  private reverseRpcHandler: ReverseRpcHandler | null = null;
+  private localEnabledProviders: string[] = [];
+  private localExcludedProviders: string[] = [];
+  private localStateSeeded = false;
   private _selfServerId = "";
   private _selfLabel = "";
   private stopped = false;
@@ -192,6 +259,10 @@ export class PaseoRelayTransport implements MeshTransport {
     this.bootstrapReader = options.bootstrapReader ?? readLocalPaseoBootstrap;
     this.clientFactory = options.clientFactory ?? createDefaultClientFactory();
     this.noPluginRetryBaseMs = options.noPluginRetryBaseMs ?? 30_000;
+    this.transientRetryBaseMs = options.transientRetryBaseMs ?? 2_000;
+    this.reverseRpcTimeoutMs = options.reverseRpcTimeoutMs ?? 35_000;
+    this.welcomeTimeoutMs = options.welcomeTimeoutMs ?? 10_000;
+    this.localExcludedProviders = [...this.getExcludedProviders()].sort(compareAscii);
   }
 
   get selfServerId(): string {
@@ -202,8 +273,23 @@ export class PaseoRelayTransport implements MeshTransport {
     return this._selfLabel;
   }
 
+  setReverseRpcHandler(handler: ReverseRpcHandler): void {
+    this.reverseRpcHandler = handler;
+  }
+
+  async updateLocalPeerState(state: {
+    enabledProviders: string[];
+    excludedProviders: string[];
+  }): Promise<void> {
+    this.localStateSeeded = true;
+    this.localEnabledProviders = [...state.enabledProviders].sort(compareAscii);
+    this.localExcludedProviders = [...state.excludedProviders].sort(compareAscii);
+    await this.syncLocalPeerStateToPeers();
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
+    this.localExcludedProviders = [...this.getExcludedProviders()].sort(compareAscii);
     const bootstrap = await this.bootstrapReader(this.paseoHome);
     const localClient = this.clientFactory.createLocalClient(bootstrap);
     this.localClient = localClient;
@@ -219,6 +305,14 @@ export class PaseoRelayTransport implements MeshTransport {
         }
       },
     });
+
+    if (!this.localStateSeeded) {
+      const localProviders = await this.listLocalProviders();
+      this.localEnabledProviders = localProviders
+        .filter(isProviderActiveInSnapshot)
+        .map((entry) => entry.id)
+        .sort(compareAscii);
+    }
 
     const subscription = localClient.observeHosts();
     this.hostsSub = subscription;
@@ -251,13 +345,13 @@ export class PaseoRelayTransport implements MeshTransport {
     this.eventsUnsub?.();
     this.eventsUnsub = null;
 
+    this.rejectAllPendingReverseCalls(new Error("Auth Sync transport stopped"));
+
     const closePromises: Promise<void>[] = [];
     for (const peer of this.peers.values()) {
-      if (peer.retryTimer !== null) {
-        clearTimeout(peer.retryTimer);
-        peer.retryTimer = null;
-      }
-      closePromises.push(this.disconnectPeer(peer));
+      this.clearRetryTimer(peer);
+      peer.inbound = null;
+      closePromises.push(this.disconnectOutbound(peer));
     }
     await Promise.allSettled(closePromises);
     this.peers.clear();
@@ -279,17 +373,22 @@ export class PaseoRelayTransport implements MeshTransport {
   }
 
   listPeers(): PeerDescriptor[] {
-    return [...this.peers.values()].map((peer) => ({
-      serverId: peer.serverId,
-      label: peer.label,
-      online: peer.online,
-      hasPlugin: peer.hasPlugin,
-      mutualHello: peer.outboundHelloOk && peer.inboundHelloOk,
-      inHostDirectory: peer.inHostDirectory,
-      enabledProviders: [...peer.enabledProviders],
-      excludedProviders: [...peer.excludedProviders],
-      knownPeerIds: [...peer.knownPeerIds],
-    }));
+    return [...this.peers.values()].map((peer) => {
+      const linkDirection = this.getLinkDirection(peer);
+      const channelReady = this.isChannelReady(peer);
+      return {
+        serverId: peer.serverId,
+        label: peer.label,
+        online: this.isPeerOnline(peer),
+        hasPlugin: peer.hasPlugin,
+        channelReady,
+        linkDirection,
+        inHostDirectory: peer.outbound.inHostDirectory,
+        enabledProviders: [...peer.enabledProviders],
+        excludedProviders: [...peer.excludedProviders],
+        knownPeerIds: [...peer.knownPeerIds],
+      };
+    });
   }
 
   async listLocalProviders(): Promise<ProviderSnapshotEntry[]> {
@@ -310,21 +409,53 @@ export class PaseoRelayTransport implements MeshTransport {
     input: TInput,
   ): Promise<TOutput> {
     const peer = this.peers.get(targetServerId);
-    if (!peer || !peer.online) {
+    if (!peer) {
       throw new Error(`Peer ${targetServerId} is not online`);
     }
-    const client = await this.ensurePeerConnected(peer);
-    try {
-      return (await client.invokePluginRpc(PLUGIN_ID, method, input)) as TOutput;
-    } catch (error) {
-      if (isPluginUnavailableError(error)) {
-        peer.hasPlugin = false;
-        peer.outboundHelloOk = false;
-        this.scheduleNoPluginRetry(peer);
-        this.emitPeersChanged();
+
+    if (
+      !this.isOutboundReady(peer) &&
+      !this.isInboundReady(peer) &&
+      peer.outbound.inHostDirectory &&
+      peer.outbound.hostOnline &&
+      peer.hasPlugin
+    ) {
+      if (peer.outbound.probing) {
+        await peer.outbound.probing.catch(() => undefined);
+      } else if (peer.outbound.retryTimer === null) {
+        await this.probePeer(peer);
       }
-      throw error;
     }
+
+    if (this.isOutboundReady(peer) && peer.outbound.client) {
+      const client = peer.outbound.client;
+      try {
+        return (await client.invokePluginRpc(PLUGIN_ID, method, input)) as TOutput;
+      } catch (error) {
+        if (isPluginUnavailableError(error)) {
+          if (!this.isInboundReady(peer)) {
+            peer.hasPlugin = false;
+          }
+          await this.disconnectOutbound(peer);
+          this.scheduleOutboundRetry(peer, "no_plugin");
+          this.emitPeersChanged();
+        }
+        throw error;
+      }
+    }
+
+    if (this.isInboundReady(peer) && peer.inbound) {
+      if (!(method in MESH_SYNC_RPCS)) {
+        throw new Error(`Unsupported reverse RPC method: ${method}`);
+      }
+      return this.invokeViaInboundChannel<TOutput>(
+        peer,
+        method as MeshSyncRpcMethod,
+        input,
+      );
+    }
+
+    throw new Error(`Peer ${targetServerId} is not online`);
   }
 
   onPeersChanged(listener: () => void): () => void {
@@ -341,101 +472,275 @@ export class PaseoRelayTransport implements MeshTransport {
     };
   }
 
-  recordInboundHello(hello: {
-    serverId: string;
-    label: string;
-    excludedProviders: string[];
-    knownPeerIds: string[];
-  }): void {
-    let peer = this.peers.get(hello.serverId);
+  handleMeshChannel(
+    input: SubscriptionInput<typeof meshChannelStream>,
+    context: {
+      push: (event: SubscriptionEvent<typeof meshChannelStream>) => Promise<void>;
+      signal: AbortSignal;
+    },
+  ): void {
+    if (this.stopped || !this._selfServerId) {
+      throw new Error("Auth Sync transport is not ready");
+    }
+    if (input.serverId === this._selfServerId) {
+      throw new Error("Cannot open mesh channel to self");
+    }
+    if (context.signal.aborted) {
+      throw new Error("Mesh channel aborted before startup");
+    }
+
+    const peer = this.getOrCreatePeer(input.serverId, input.label || input.serverId);
+    if (peer.inbound && peer.inbound.channelId !== input.channelId) {
+      this.rejectPendingReverseCallsForChannel(
+        peer.inbound.channelId,
+        new Error(`Peer ${input.serverId} reconnected on a new channel`),
+      );
+    }
+
+    const inboundEntry: InboundLinkState = {
+      channelId: input.channelId,
+      push: context.push,
+      signal: context.signal,
+    };
+    peer.inbound = inboundEntry;
+    peer.hasPlugin = true;
+    if (input.label) {
+      peer.label = input.label;
+    }
+    peer.enabledProviders = [...input.enabledProviders];
+    peer.excludedProviders = [...input.excludedProviders];
+    peer.knownPeerIds = [...input.knownPeerIds];
+
+    const localState = this.buildLocalStateFields();
+    peer.lastSentStateSig = JSON.stringify(localState);
+
+    void context
+      .push({
+        type: "welcome",
+        serverId: this._selfServerId,
+        pluginVersion: PLUGIN_VERSION,
+        os: platform(),
+        ...localState,
+      })
+      .catch(() => undefined);
+
+    context.signal.addEventListener(
+      "abort",
+      () => {
+        this.rejectPendingReverseCallsForChannel(
+          input.channelId,
+          new Error(`Inbound channel closed for ${input.serverId}`),
+        );
+        const current = this.peers.get(input.serverId);
+        if (!current || current.inbound !== inboundEntry) {
+          return;
+        }
+        current.inbound = null;
+        if (!current.outbound.inHostDirectory) {
+          this.peers.delete(input.serverId);
+        } else if (!this.isChannelReady(current)) {
+          current.lastSentStateSig = null;
+        }
+        void this.syncLocalPeerStateToPeers();
+        this.emitPeersChanged();
+      },
+      { once: true },
+    );
+
+    void this.syncLocalPeerStateToPeers();
+    this.emitPeersChanged();
+  }
+
+  handleMeshPeerState(
+    input: RpcInput<typeof meshPeerStateRpc>,
+  ): RpcOutput<typeof meshPeerStateRpc> {
+    const peer = this.peers.get(input.serverId);
+    if (!peer || peer.inbound?.channelId !== input.channelId) {
+      return { accepted: false };
+    }
+
+    if (input.label) {
+      peer.label = input.label;
+    }
+    peer.enabledProviders = [...input.enabledProviders];
+    peer.excludedProviders = [...input.excludedProviders];
+    peer.knownPeerIds = [...input.knownPeerIds];
+    this.emitPeersChanged();
+    return { accepted: true };
+  }
+
+  handleMeshReply(
+    input: RpcInput<typeof meshReplyRpc>,
+  ): RpcOutput<typeof meshReplyRpc> {
+    const pending = this.pendingReverseCalls.get(input.callId);
+    if (!pending || pending.channelId !== input.channelId) {
+      return { accepted: false };
+    }
+
+    this.pendingReverseCalls.delete(input.callId);
+    clearTimeout(pending.timer);
+
+    if (!input.ok) {
+      pending.reject(new Error(input.error));
+      return { accepted: true };
+    }
+
+    const contract = MESH_SYNC_RPCS[pending.method];
+    const parsed = contract.output.safeParse(input.output);
+    if (!parsed.success) {
+      pending.reject(
+        new Error(`Invalid reverse RPC output for ${pending.method}`),
+      );
+      return { accepted: false };
+    }
+
+    pending.resolve(parsed.data);
+    return { accepted: true };
+  }
+
+  private isOutboundReady(peer: UnifiedPeerState): boolean {
+    return (
+      peer.outbound.hostOnline &&
+      peer.outbound.client !== null &&
+      peer.outbound.welcomeReceived
+    );
+  }
+
+  private isInboundReady(peer: UnifiedPeerState): boolean {
+    return peer.inbound !== null && !peer.inbound.signal.aborted;
+  }
+
+  private isChannelReady(peer: UnifiedPeerState): boolean {
+    return this.isOutboundReady(peer) || this.isInboundReady(peer);
+  }
+
+  private isPeerOnline(peer: UnifiedPeerState): boolean {
+    return (
+      this.isChannelReady(peer) ||
+      (peer.outbound.inHostDirectory && peer.outbound.hostOnline)
+    );
+  }
+
+  private getLinkDirection(peer: UnifiedPeerState): PeerLinkDirection {
+    const out = this.isOutboundReady(peer);
+    const inb = this.isInboundReady(peer);
+    if (out && inb) return "both";
+    if (out) return "outbound";
+    if (inb) return "inbound";
+    return "none";
+  }
+
+  private getOrCreatePeer(serverId: string, label: string): UnifiedPeerState {
+    let peer = this.peers.get(serverId);
     if (!peer) {
       peer = {
-        serverId: hello.serverId,
-        label: hello.label || hello.serverId,
-        online: false,
+        serverId,
+        label: label || serverId,
         hasPlugin: true,
-        inHostDirectory: false,
-        outboundHelloOk: false,
-        inboundHelloOk: true,
         enabledProviders: [],
-        excludedProviders: [...hello.excludedProviders],
-        knownPeerIds: [...hello.knownPeerIds],
-        client: null,
-        routeId: null,
-        connecting: null,
-        noPluginRetries: 0,
-        retryTimer: null,
+        excludedProviders: [],
+        knownPeerIds: [],
+        outbound: {
+          inHostDirectory: false,
+          hostOnline: false,
+          client: null,
+          routeId: null,
+          channelId: null,
+          channelSub: null,
+          channelUnsub: null,
+          statusUnsub: null,
+          welcomeReceived: false,
+          connecting: null,
+          probing: null,
+          rejectPendingWelcome: null,
+          retryKind: "none",
+          retryAttempts: 0,
+          retryTimer: null,
+        },
+        inbound: null,
+        lastSentStateSig: null,
       };
-      this.peers.set(hello.serverId, peer);
-    } else {
-      peer.inboundHelloOk = true;
-      peer.hasPlugin = true;
-      peer.excludedProviders = [...hello.excludedProviders];
-      peer.knownPeerIds = [...hello.knownPeerIds];
-      if (hello.label) {
-        peer.label = hello.label;
-      }
+      this.peers.set(serverId, peer);
     }
-
-    if (peer.inHostDirectory && peer.online && !peer.outboundHelloOk && !this.stopped) {
-      void this.probePeer(peer);
-    }
-    this.emitPeersChanged();
+    return peer;
   }
 
-  async broadcastHello(): Promise<void> {
-    if (this.stopped) return;
-    const payload = this.buildLocalHelloPayload();
-    const targets = [...this.peers.values()].filter(
-      (peer) => peer.inHostDirectory && peer.online && peer.hasPlugin,
-    );
-    await Promise.allSettled(
-      targets.map(async (peer) => {
-        try {
-          const client = await this.ensurePeerConnected(peer);
-          const response = (await client.invokePluginRpc(
-            PLUGIN_ID,
-            "mesh.hello",
-            payload,
-          )) as HelloWirePayload;
-          peer.outboundHelloOk = true;
-          peer.excludedProviders = Array.isArray(response.excludedProviders)
-            ? [...response.excludedProviders]
-            : [];
-          peer.knownPeerIds = Array.isArray(response.knownPeerIds)
-            ? [...response.knownPeerIds]
-            : [];
-        } catch (error) {
-          if (isPluginUnavailableError(error)) {
-            peer.hasPlugin = false;
-            peer.outboundHelloOk = false;
-            this.scheduleNoPluginRetry(peer);
-          }
-        }
-      }),
-    );
-    this.emitPeersChanged();
-  }
-
-  private buildLocalHelloPayload(): HelloWirePayload {
-    const knownPeerIds: string[] = [];
+  private getActiveDirectPeerIds(): string[] {
+    const ids: string[] = [];
     for (const peer of this.peers.values()) {
-      if (
-        peer.inHostDirectory &&
-        peer.serverId &&
-        peer.serverId !== this._selfServerId
-      ) {
-        knownPeerIds.push(peer.serverId);
+      if (!peer.serverId || peer.serverId === this._selfServerId) continue;
+      if (this.isChannelReady(peer)) {
+        ids.push(peer.serverId);
       }
     }
+    return ids.sort(compareAscii);
+  }
+
+  private buildLocalStateFields(): {
+    label: string;
+    enabledProviders: string[];
+    excludedProviders: string[];
+    knownPeerIds: string[];
+  } {
     return {
-      serverId: this._selfServerId,
       label: this._selfLabel,
-      pluginVersion: PLUGIN_VERSION,
-      os: platform(),
-      excludedProviders: this.getExcludedProviders(),
-      knownPeerIds,
+      enabledProviders: [...this.localEnabledProviders],
+      excludedProviders: [...this.localExcludedProviders],
+      knownPeerIds: this.getActiveDirectPeerIds(),
     };
+  }
+
+  private async syncLocalPeerStateToPeers(): Promise<void> {
+    if (this.stopped || !this._selfServerId) return;
+    const stateFields = this.buildLocalStateFields();
+    const sig = JSON.stringify(stateFields);
+    const updates: Promise<void>[] = [];
+
+    for (const peer of this.peers.values()) {
+      if (!this.isChannelReady(peer)) continue;
+      if (peer.lastSentStateSig === sig) continue;
+      peer.lastSentStateSig = sig;
+
+      if (
+        this.isOutboundReady(peer) &&
+        peer.outbound.client &&
+        peer.outbound.channelId
+      ) {
+        const client = peer.outbound.client;
+        const channelId = peer.outbound.channelId;
+        updates.push(
+          client
+            .invokePluginRpc(PLUGIN_ID, "mesh.peer_state", {
+              channelId,
+              serverId: this._selfServerId,
+              ...stateFields,
+            })
+            .then(() => undefined)
+            .catch(() => {
+              if (peer.lastSentStateSig === sig) {
+                peer.lastSentStateSig = null;
+              }
+            }),
+        );
+      } else if (this.isInboundReady(peer) && peer.inbound) {
+        updates.push(
+          peer.inbound
+            .push({
+              type: "peer_state",
+              ...stateFields,
+            })
+            .catch(() => {
+              if (peer.lastSentStateSig === sig) {
+                peer.lastSentStateSig = null;
+              }
+            }),
+        );
+      }
+    }
+
+    if (updates.length > 0) {
+      await Promise.allSettled(updates);
+    }
   }
 
   private async applyHostDirectory(directory: HostDirectory): Promise<void> {
@@ -452,80 +757,72 @@ export class PaseoRelayTransport implements MeshTransport {
       const isOnline = host.enabled && host.status === "online";
       const label = host.label ?? host.serverId;
 
-      let peer = this.peers.get(host.serverId);
-      if (!peer) {
-        peer = {
-          serverId: host.serverId,
-          label,
-          online: isOnline,
-          hasPlugin: true,
-          inHostDirectory: true,
-          outboundHelloOk: false,
-          inboundHelloOk: false,
-          enabledProviders: [],
-          excludedProviders: [],
-          knownPeerIds: [],
-          client: null,
-          routeId: null,
-          connecting: null,
-          noPluginRetries: 0,
-          retryTimer: null,
-        };
-        this.peers.set(host.serverId, peer);
-      } else {
-        peer.label = label;
-        peer.inHostDirectory = true;
-      }
+      const peer = this.getOrCreatePeer(host.serverId, label);
+      peer.label = label;
+      peer.outbound.inHostDirectory = true;
 
-      const wasOnline = peer.online;
-      peer.online = isOnline;
+      const wasOnline = peer.outbound.hostOnline;
+      peer.outbound.hostOnline = isOnline;
 
-      if (isOnline && (!wasOnline || !peer.client || !peer.outboundHelloOk)) {
-        if (peer.retryTimer !== null) {
-          clearTimeout(peer.retryTimer);
-          peer.retryTimer = null;
-        }
-        peer.noPluginRetries = 0;
+      if (
+        isOnline &&
+        (!wasOnline ||
+          (!this.isOutboundReady(peer) &&
+            !peer.outbound.probing &&
+            peer.outbound.retryTimer === null))
+      ) {
+        this.clearRetryTimer(peer);
+        peer.outbound.retryKind = "none";
+        peer.outbound.retryAttempts = 0;
         probes.push(this.probePeer(peer));
-      } else if (!isOnline && (wasOnline || peer.client)) {
-        peer.outboundHelloOk = false;
-        peer.inboundHelloOk = false;
-        peer.enabledProviders = [];
-        if (peer.retryTimer !== null) {
-          clearTimeout(peer.retryTimer);
-          peer.retryTimer = null;
+      } else if (
+        !isOnline &&
+        (wasOnline ||
+          peer.outbound.client ||
+          peer.outbound.channelSub ||
+          peer.outbound.retryTimer !== null)
+      ) {
+        this.clearRetryTimer(peer);
+        peer.outbound.retryKind = "none";
+        peer.outbound.retryAttempts = 0;
+        if (!this.isInboundReady(peer)) {
+          peer.enabledProviders = [];
+          peer.excludedProviders = [];
+          peer.knownPeerIds = [];
+          peer.lastSentStateSig = null;
         }
-        probes.push(this.disconnectPeer(peer));
+        probes.push(this.disconnectOutbound(peer));
       }
     }
 
     for (const [serverId, peer] of this.peers.entries()) {
       if (!seenServerIds.has(serverId)) {
-        peer.online = false;
-        peer.inHostDirectory = false;
-        peer.outboundHelloOk = false;
-        if (peer.retryTimer !== null) {
-          clearTimeout(peer.retryTimer);
-          peer.retryTimer = null;
-        }
-        probes.push(this.disconnectPeer(peer));
-        if (!peer.inboundHelloOk) {
+        peer.outbound.inHostDirectory = false;
+        peer.outbound.hostOnline = false;
+        this.clearRetryTimer(peer);
+        peer.outbound.retryKind = "none";
+        peer.outbound.retryAttempts = 0;
+        probes.push(this.disconnectOutbound(peer));
+        if (!this.isInboundReady(peer)) {
           this.peers.delete(serverId);
         }
       }
     }
 
     await Promise.allSettled(probes);
+    void this.syncLocalPeerStateToPeers();
     this.emitPeersChanged();
   }
 
-  private async ensurePeerConnected(peer: PooledPeerState): Promise<RoutedDaemonClient> {
-    if (peer.client) {
-      return peer.client;
+  private async ensurePeerConnected(
+    peer: UnifiedPeerState,
+  ): Promise<RoutedDaemonClient> {
+    if (peer.outbound.client) {
+      return peer.outbound.client;
     }
-    if (peer.connecting) {
-      await peer.connecting;
-      if (peer.client) return peer.client;
+    if (peer.outbound.connecting) {
+      await peer.outbound.connecting;
+      if (peer.outbound.client) return peer.outbound.client;
       throw new Error(`Failed to connect routed client to ${peer.serverId}`);
     }
     if (!this.localClient) {
@@ -545,13 +842,29 @@ export class PaseoRelayTransport implements MeshTransport {
       );
       try {
         await remoteClient.connect();
-        if (this.stopped || !peer.online) {
+        if (this.stopped || !peer.outbound.hostOnline) {
           await remoteClient.close().catch(() => undefined);
           localClient.closeHostRoute(routeId);
           return;
         }
-        peer.client = remoteClient;
-        peer.routeId = routeId;
+        peer.outbound.client = remoteClient;
+        peer.outbound.routeId = routeId;
+        if (remoteClient.subscribeConnectionStatus) {
+          peer.outbound.statusUnsub = remoteClient.subscribeConnectionStatus(
+            (state) => {
+              if (
+                (state.status === "disconnected" || state.status === "disposed") &&
+                peer.outbound.client === remoteClient
+              ) {
+                void this.handleOutboundClosed(
+                  peer,
+                  remoteClient,
+                  state.reason ?? `Route ${state.status}`,
+                );
+              }
+            },
+          );
+        }
       } catch (error) {
         await remoteClient.close().catch(() => undefined);
         try {
@@ -562,92 +875,408 @@ export class PaseoRelayTransport implements MeshTransport {
       }
     })();
 
-    peer.connecting = connectWork;
+    peer.outbound.connecting = connectWork;
     try {
       await connectWork;
     } finally {
-      if (peer.connecting === connectWork) {
-        peer.connecting = null;
+      if (peer.outbound.connecting === connectWork) {
+        peer.outbound.connecting = null;
       }
     }
 
-    if (!peer.client) {
+    if (!peer.outbound.client) {
       throw new Error(`Routed client for ${peer.serverId} closed during connect`);
     }
-    return peer.client;
+    return peer.outbound.client;
   }
 
-  private async probePeer(peer: PooledPeerState): Promise<void> {
-    if (this.stopped || !peer.online) return;
+  private async probePeer(peer: UnifiedPeerState): Promise<void> {
+    if (this.stopped || !peer.outbound.hostOnline || !this._selfServerId) {
+      return;
+    }
+    if (peer.outbound.probing) {
+      return peer.outbound.probing;
+    }
+
+    const work = this.runPeerProbe(peer).finally(() => {
+      if (peer.outbound.probing === work) {
+        peer.outbound.probing = null;
+      }
+    });
+    peer.outbound.probing = work;
+    return work;
+  }
+
+  private async runPeerProbe(peer: UnifiedPeerState): Promise<void> {
+    if (this.stopped || !peer.outbound.hostOnline || !this._selfServerId) {
+      return;
+    }
+
+    let welcomeTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const remoteClient = await this.ensurePeerConnected(peer);
-      const snapshot = await remoteClient.getProvidersSnapshot();
-      peer.enabledProviders = snapshot.entries
-        .map((entry) => ({
-          id: entry.provider,
-          enabled: entry.enabled === true,
-          status: String(entry.status),
-        }))
-        .filter(isProviderActiveInSnapshot)
-        .map((entry) => entry.id);
+      if (this.stopped || !peer.outbound.hostOnline) return;
 
-      const helloResponse = (await remoteClient.invokePluginRpc(
-        PLUGIN_ID,
-        "mesh.hello",
-        this.buildLocalHelloPayload(),
-      )) as HelloWirePayload;
-
-      peer.hasPlugin = true;
-      peer.noPluginRetries = 0;
-      peer.outboundHelloOk = true;
-      peer.excludedProviders = Array.isArray(helloResponse.excludedProviders)
-        ? [...helloResponse.excludedProviders]
-        : [];
-      peer.knownPeerIds = Array.isArray(helloResponse.knownPeerIds)
-        ? [...helloResponse.knownPeerIds]
-        : [];
-      if (helloResponse.label) {
-        peer.label = helloResponse.label;
+      peer.outbound.channelUnsub?.();
+      peer.outbound.channelUnsub = null;
+      if (peer.outbound.channelSub) {
+        await peer.outbound.channelSub.release().catch(() => undefined);
+        peer.outbound.channelSub = null;
       }
-      this.emitPeersChanged();
+
+      const channelId = randomUUID();
+      const localState = this.buildLocalStateFields();
+      const channelInput: SubscriptionInput<typeof meshChannelStream> = {
+        channelId,
+        serverId: this._selfServerId,
+        pluginVersion: PLUGIN_VERSION,
+        os: platform(),
+        ...localState,
+      };
+
+      const sub = remoteClient.observePluginRpc(
+        PLUGIN_ID,
+        "mesh.channel",
+        channelInput,
+      );
+      peer.outbound.channelSub = sub;
+      peer.outbound.channelId = channelId;
+      peer.outbound.welcomeReceived = false;
+
+      let settled = false;
+      let resolveWelcome!: () => void;
+      let rejectWelcome!: (error: Error) => void;
+      const welcomePromise = new Promise<void>((resolve, reject) => {
+        resolveWelcome = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        rejectWelcome = (error: Error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        };
+      });
+      peer.outbound.rejectPendingWelcome = rejectWelcome;
+      void welcomePromise.catch(() => undefined);
+      void sub.ready.catch(() => undefined);
+
+      welcomeTimer = setTimeout(() => {
+        rejectWelcome(new Error(`Timed out waiting for welcome from ${peer.serverId}`));
+      }, this.welcomeTimeoutMs);
+      if (typeof welcomeTimer === "object" && "unref" in welcomeTimer) {
+        welcomeTimer.unref();
+      }
+
+      peer.outbound.channelUnsub = sub.subscribe({
+        snapshot: () => {},
+        update: (message) => {
+          if (
+            peer.outbound.channelId !== channelId ||
+            peer.outbound.client !== remoteClient
+          ) {
+            return;
+          }
+          if (message.type === "plugin.rpc.event") {
+            const payload = message.payload as { event?: unknown } | undefined;
+            const parsed = MeshChannelEventSchema.safeParse(payload?.event);
+            if (!parsed.success) {
+              return;
+            }
+            const event = parsed.data;
+            if (event.type === "welcome") {
+              if (event.serverId !== peer.serverId) {
+                const mismatch = new Error(
+                  `Peer identity mismatch: expected ${peer.serverId}, got ${event.serverId}`,
+                );
+                rejectWelcome(mismatch);
+                void this.handleOutboundClosed(peer, remoteClient, mismatch.message);
+                return;
+              }
+              peer.hasPlugin = true;
+              if (event.label) {
+                peer.label = event.label;
+              }
+              peer.enabledProviders = [...event.enabledProviders];
+              peer.excludedProviders = [...event.excludedProviders];
+              peer.knownPeerIds = [...event.knownPeerIds];
+              peer.outbound.welcomeReceived = true;
+              peer.outbound.retryKind = "none";
+              peer.outbound.retryAttempts = 0;
+              peer.lastSentStateSig = JSON.stringify(localState);
+              resolveWelcome();
+              this.emitPeersChanged();
+              void this.syncLocalPeerStateToPeers();
+              return;
+            }
+            if (event.type === "peer_state") {
+              if (event.label) {
+                peer.label = event.label;
+              }
+              peer.enabledProviders = [...event.enabledProviders];
+              peer.excludedProviders = [...event.excludedProviders];
+              peer.knownPeerIds = [...event.knownPeerIds];
+              this.emitPeersChanged();
+              return;
+            }
+            if (event.type === "rpc_request") {
+              void this.dispatchReverseRpcRequest(
+                peer,
+                channelId,
+                remoteClient,
+                event,
+              );
+            }
+            return;
+          }
+          if (message.type === "plugin.rpc.closed") {
+            const payload = message.payload as { error?: string } | undefined;
+            const reason = payload?.error || "Plugin channel closed";
+            rejectWelcome(new Error(reason));
+            void this.handleOutboundClosed(peer, remoteClient, reason);
+          }
+        },
+        error: (err) => {
+          const errorObj = err instanceof Error ? err : new Error(String(err));
+          rejectWelcome(errorObj);
+          void this.handleOutboundClosed(peer, remoteClient, redactError(errorObj));
+        },
+      });
+
+      await Promise.all([sub.ready, welcomePromise]);
     } catch (error) {
+      if (this.stopped) return;
       if (isPluginUnavailableError(error)) {
-        peer.hasPlugin = false;
-        peer.outboundHelloOk = false;
-        this.scheduleNoPluginRetry(peer);
+        if (!this.isInboundReady(peer)) {
+          peer.hasPlugin = false;
+        }
+        await this.disconnectOutbound(peer);
+        this.scheduleOutboundRetry(peer, "no_plugin");
         this.emitPeersChanged();
         return;
       }
       console.error(
         `[paseo-auth-sync] Peer probe failed for ${peer.serverId}: ${redactError(error)}`,
       );
-      await this.disconnectPeer(peer);
+      await this.disconnectOutbound(peer);
+      this.scheduleOutboundRetry(peer, "transient");
       this.emitPeersChanged();
+    } finally {
+      peer.outbound.rejectPendingWelcome = null;
+      if (welcomeTimer !== null) {
+        clearTimeout(welcomeTimer);
+      }
     }
   }
 
-  private scheduleNoPluginRetry(peer: PooledPeerState): void {
-    if (this.stopped || !peer.online) return;
-    if (peer.retryTimer !== null) return;
-    const delayMs = Math.min(
-      this.noPluginRetryBaseMs * 2 ** peer.noPluginRetries,
-      300_000,
-    );
-    peer.noPluginRetries += 1;
-    peer.retryTimer = setTimeout(() => {
-      peer.retryTimer = null;
+  private async dispatchReverseRpcRequest(
+    peer: UnifiedPeerState,
+    channelId: string,
+    client: RoutedDaemonClient,
+    request: { callId: string; method: MeshSyncRpcMethod; input: unknown },
+  ): Promise<void> {
+    let reply: RpcInput<typeof meshReplyRpc>;
+    try {
+      if (
+        this.stopped ||
+        peer.outbound.channelId !== channelId ||
+        peer.outbound.client !== client
+      ) {
+        return;
+      }
+      if (!this.reverseRpcHandler) {
+        throw new Error("Reverse RPC handler is not registered");
+      }
+      const contract = MESH_SYNC_RPCS[request.method];
+      const parsedInput = contract.input.safeParse(request.input);
+      if (!parsedInput.success) {
+        throw new Error(`Invalid input for ${request.method}`);
+      }
+      if (parsedInput.data.fromServerId !== peer.serverId) {
+        throw new Error(
+          `Sender mismatch on ${request.method}: expected ${peer.serverId}`,
+        );
+      }
+      const output = await this.reverseRpcHandler(
+        peer.serverId,
+        request.method,
+        parsedInput.data,
+      );
+      reply = {
+        channelId,
+        callId: request.callId,
+        ok: true,
+        output,
+      };
+    } catch (error) {
+      reply = {
+        channelId,
+        callId: request.callId,
+        ok: false,
+        error: redactError(error),
+      };
+    }
+
+    if (
+      this.stopped ||
+      peer.outbound.channelId !== channelId ||
+      peer.outbound.client !== client
+    ) {
+      return;
+    }
+    try {
+      await client.invokePluginRpc(PLUGIN_ID, "mesh.reply", reply);
+    } catch {
+    }
+  }
+
+  private invokeViaInboundChannel<TOutput>(
+    peer: UnifiedPeerState,
+    method: MeshSyncRpcMethod,
+    input: unknown,
+  ): Promise<TOutput> {
+    const inbound = peer.inbound;
+    if (!inbound || inbound.signal.aborted) {
+      return Promise.reject(new Error(`Peer ${peer.serverId} is not online`));
+    }
+    const callId = randomUUID();
+    const channelId = inbound.channelId;
+
+    return new Promise<TOutput>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const entry = this.pendingReverseCalls.get(callId);
+        if (!entry) return;
+        this.pendingReverseCalls.delete(callId);
+        reject(
+          new Error(
+            `Reverse RPC ${method} to ${peer.serverId} timed out after ${this.reverseRpcTimeoutMs}ms`,
+          ),
+        );
+      }, this.reverseRpcTimeoutMs);
+      if (typeof timer === "object" && "unref" in timer) {
+        timer.unref();
+      }
+
+      this.pendingReverseCalls.set(callId, {
+        channelId,
+        serverId: peer.serverId,
+        method,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+
+      void inbound
+        .push({
+          type: "rpc_request",
+          callId,
+          method,
+          input,
+        })
+        .catch((error) => {
+          const entry = this.pendingReverseCalls.get(callId);
+          if (!entry) return;
+          this.pendingReverseCalls.delete(callId);
+          clearTimeout(entry.timer);
+          reject(
+            error instanceof Error
+              ? error
+              : new Error(redactError(error)),
+          );
+        });
+    });
+  }
+
+  private async handleOutboundClosed(
+    peer: UnifiedPeerState,
+    client: RoutedDaemonClient,
+    reason: string,
+  ): Promise<void> {
+    if (this.stopped || peer.outbound.client !== client) {
+      return;
+    }
+    const unavailable = isPluginUnavailableError(reason);
+    await this.disconnectOutbound(peer);
+    if (unavailable && !this.isInboundReady(peer)) {
+      peer.hasPlugin = false;
+    }
+    if (!peer.outbound.inHostDirectory && !this.isInboundReady(peer)) {
+      this.peers.delete(peer.serverId);
+    } else if (peer.outbound.inHostDirectory && peer.outbound.hostOnline) {
+      this.scheduleOutboundRetry(peer, unavailable ? "no_plugin" : "transient");
+    }
+    void this.syncLocalPeerStateToPeers();
+    this.emitPeersChanged();
+  }
+
+  private scheduleOutboundRetry(
+    peer: UnifiedPeerState,
+    kind: "no_plugin" | "transient",
+  ): void {
+    if (this.stopped || !peer.outbound.hostOnline || !peer.outbound.inHostDirectory) {
+      return;
+    }
+    if (peer.outbound.retryTimer !== null) {
+      return;
+    }
+    if (peer.outbound.retryKind !== kind) {
+      peer.outbound.retryKind = kind;
+      peer.outbound.retryAttempts = 0;
+    }
+    const baseMs =
+      kind === "no_plugin" ? this.noPluginRetryBaseMs : this.transientRetryBaseMs;
+    const capMs = kind === "no_plugin" ? 300_000 : 30_000;
+    const delayMs = Math.min(baseMs * 2 ** peer.outbound.retryAttempts, capMs);
+    peer.outbound.retryAttempts += 1;
+
+    peer.outbound.retryTimer = setTimeout(() => {
+      peer.outbound.retryTimer = null;
       void this.probePeer(peer);
     }, delayMs);
-    if (typeof peer.retryTimer === "object" && "unref" in peer.retryTimer) {
-      peer.retryTimer.unref();
+    if (
+      typeof peer.outbound.retryTimer === "object" &&
+      "unref" in peer.outbound.retryTimer
+    ) {
+      peer.outbound.retryTimer.unref();
     }
   }
 
-  private async disconnectPeer(peer: PooledPeerState): Promise<void> {
-    const client = peer.client;
-    const routeId = peer.routeId;
-    peer.client = null;
-    peer.routeId = null;
+  private clearRetryTimer(peer: UnifiedPeerState): void {
+    if (peer.outbound.retryTimer !== null) {
+      clearTimeout(peer.outbound.retryTimer);
+      peer.outbound.retryTimer = null;
+    }
+  }
+
+  private async disconnectOutbound(peer: UnifiedPeerState): Promise<void> {
+    const channelUnsub = peer.outbound.channelUnsub;
+    const channelSub = peer.outbound.channelSub;
+    const statusUnsub = peer.outbound.statusUnsub;
+    const client = peer.outbound.client;
+    const routeId = peer.outbound.routeId;
+    const rejectPendingWelcome = peer.outbound.rejectPendingWelcome;
+
+    peer.outbound.channelUnsub = null;
+    peer.outbound.channelSub = null;
+    peer.outbound.channelId = null;
+    peer.outbound.statusUnsub = null;
+    peer.outbound.rejectPendingWelcome = null;
+    peer.outbound.welcomeReceived = false;
+    peer.outbound.client = null;
+    peer.outbound.routeId = null;
+    if (!this.isInboundReady(peer)) {
+      peer.lastSentStateSig = null;
+    }
+
+    rejectPendingWelcome?.(
+      new Error(`Outbound link disconnected for ${peer.serverId}`),
+    );
+    channelUnsub?.();
+    statusUnsub?.();
+    if (channelSub) {
+      await channelSub.release().catch(() => undefined);
+    }
     if (client) {
       await client.close().catch(() => undefined);
     }
@@ -656,6 +1285,27 @@ export class PaseoRelayTransport implements MeshTransport {
         this.localClient.closeHostRoute(routeId);
       } catch {
       }
+    }
+  }
+
+  private rejectPendingReverseCallsForChannel(
+    channelId: string,
+    error: Error,
+  ): void {
+    for (const [callId, entry] of this.pendingReverseCalls.entries()) {
+      if (entry.channelId === channelId) {
+        this.pendingReverseCalls.delete(callId);
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+    }
+  }
+
+  private rejectAllPendingReverseCalls(error: Error): void {
+    for (const [callId, entry] of this.pendingReverseCalls.entries()) {
+      this.pendingReverseCalls.delete(callId);
+      clearTimeout(entry.timer);
+      entry.reject(error);
     }
   }
 

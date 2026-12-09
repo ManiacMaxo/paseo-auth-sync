@@ -1,3 +1,6 @@
+import type { MeshSyncRpcMethod } from "../../shared/contracts";
+import type { PeerLinkDirection } from "../../shared/types";
+
 export interface ProviderSnapshotEntry {
   id: string;
   enabled: boolean;
@@ -9,12 +12,19 @@ export interface PeerDescriptor {
   label: string;
   online: boolean;
   hasPlugin: boolean;
-  mutualHello: boolean;
+  channelReady: boolean;
+  linkDirection: PeerLinkDirection;
   inHostDirectory?: boolean;
   enabledProviders: string[];
   excludedProviders?: string[];
   knownPeerIds: string[];
 }
+
+export type ReverseRpcHandler = (
+  fromServerId: string,
+  method: MeshSyncRpcMethod,
+  input: unknown,
+) => Promise<unknown>;
 
 export interface MeshTransport {
   readonly selfServerId: string;
@@ -30,13 +40,11 @@ export interface MeshTransport {
   ): Promise<TOutput>;
   onPeersChanged(listener: () => void): () => void;
   onProvidersChanged(listener: () => void): () => void;
-  recordInboundHello?(peer: {
-    serverId: string;
-    label: string;
+  setReverseRpcHandler?(handler: ReverseRpcHandler): void;
+  updateLocalPeerState?(state: {
+    enabledProviders: string[];
     excludedProviders: string[];
-    knownPeerIds: string[];
-  }): void;
-  broadcastHello?(): Promise<void>;
+  }): Promise<void>;
 }
 
 export function isProviderActiveInSnapshot(

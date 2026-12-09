@@ -18,6 +18,20 @@ export const PeerStatusSchema = z.enum([
   "incomplete_mesh",
 ]);
 
+export const PeerLinkDirectionSchema = z.enum([
+  "outbound",
+  "inbound",
+  "both",
+  "none",
+]);
+
+export const MeshSyncRpcMethodSchema = z.enum([
+  "mesh.digest",
+  "mesh.pull",
+  "mesh.push",
+  "mesh.refresh",
+]);
+
 export const SlotHealthSchema = z.enum([
   "ok",
   "expiring",
@@ -52,19 +66,74 @@ export const AuthRecordEnvelopeSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
 });
 
-export const MeshHelloPayloadSchema = z.object({
-  serverId: z.string().min(1),
+export const PeerStateFieldsSchema = z.object({
   label: z.string(),
-  pluginVersion: z.string().min(1),
-  os: z.string().min(1),
+  enabledProviders: z.array(z.string()),
   excludedProviders: z.array(z.string()),
   knownPeerIds: z.array(z.string()),
 });
 
-export const meshHelloRpc = defineRpc({
-  name: "mesh.hello",
-  input: MeshHelloPayloadSchema,
-  output: MeshHelloPayloadSchema,
+export const MeshChannelInputSchema = PeerStateFieldsSchema.extend({
+  channelId: z.string().min(1),
+  serverId: z.string().min(1),
+  pluginVersion: z.string().min(1),
+  os: z.string().min(1),
+});
+
+export const MeshChannelEventSchema = z.discriminatedUnion("type", [
+  PeerStateFieldsSchema.extend({
+    type: z.literal("welcome"),
+    serverId: z.string().min(1),
+    pluginVersion: z.string().min(1),
+    os: z.string().min(1),
+  }),
+  PeerStateFieldsSchema.extend({
+    type: z.literal("peer_state"),
+  }),
+  z.object({
+    type: z.literal("rpc_request"),
+    callId: z.string().min(1),
+    method: MeshSyncRpcMethodSchema,
+    input: z.unknown(),
+  }),
+]);
+
+export const meshChannelStream = defineSubscription({
+  name: "mesh.channel",
+  input: MeshChannelInputSchema,
+  event: MeshChannelEventSchema,
+});
+
+export const meshPeerStateRpc = defineRpc({
+  name: "mesh.peer_state",
+  input: PeerStateFieldsSchema.extend({
+    channelId: z.string().min(1),
+    serverId: z.string().min(1),
+  }),
+  output: z.object({
+    accepted: z.boolean(),
+  }),
+});
+
+export const meshReplyRpc = defineRpc({
+  name: "mesh.reply",
+  input: z.discriminatedUnion("ok", [
+    z.object({
+      channelId: z.string().min(1),
+      callId: z.string().min(1),
+      ok: z.literal(true),
+      output: z.unknown(),
+    }),
+    z.object({
+      channelId: z.string().min(1),
+      callId: z.string().min(1),
+      ok: z.literal(false),
+      error: z.string(),
+    }),
+  ]),
+  output: z.object({
+    accepted: z.boolean(),
+  }),
 });
 
 export const meshDigestRpc = defineRpc({
@@ -132,13 +201,23 @@ export const meshRefreshRpc = defineRpc({
   }),
 });
 
+export const MESH_SYNC_RPCS = {
+  "mesh.digest": meshDigestRpc,
+  "mesh.pull": meshPullRpc,
+  "mesh.push": meshPushRpc,
+  "mesh.refresh": meshRefreshRpc,
+} as const;
+
+export type MeshSyncRpcMethod = keyof typeof MESH_SYNC_RPCS;
+
 export const UiPeerStatusSchema = z.object({
   serverId: z.string(),
   label: z.string(),
   status: PeerStatusSchema,
   online: z.boolean(),
   hasPlugin: z.boolean(),
-  mutualHello: z.boolean(),
+  channelReady: z.boolean(),
+  linkDirection: PeerLinkDirectionSchema,
   enabledProviders: z.array(z.string()),
   missingDirectPeers: z.array(z.string()),
 });

@@ -4,14 +4,14 @@ Auth Sync keeps one shared login for each supported AI provider synchronized acr
 
 ## How it works
 
-Each host inspects its local Paseo provider snapshot and joins the sync group for every supported provider that is enabled and available on that host. Hosts connect directly to one another over Paseo host routes, complete a mutual handshake, and elect the member with the lowest ASCII server ID as the leader for each provider.
+Each host inspects its local Paseo provider snapshot and joins the sync group for every supported provider that is enabled and available on that host. Hosts connect over Paseo host routes using one link per pair in either direction (`a -> b`, `b -> a`, or both), establish a bidirectional plugin channel over that link, and elect the member with the lowest ASCII server ID as the leader for each provider.
 
 Only the elected leader runs proactive OAuth refreshes for a provider. After a refresh succeeds, the leader writes the new credentials atomically to its local journal and provider store, then pushes the updated revision to every online peer in that provider group. On startup or after system sleep, each host pauses scheduled refreshes until a digest and pull round completes.
 
 ## Setup
 
 - Requires Paseo `>=0.19.0` on macOS or Linux.
-- Configure direct two-way Paseo host links between every pair of daemons that should share credentials, and grant `daemon.manage` on each link.
+- Configure one Paseo host link per pair of daemons in either direction (`N*(N-1)/2` links, for example `a -> b`, `a -> c`, `b -> c`), and grant `daemon.manage` on each link. Each one-way link carries reverse calls over a Paseo plugin subscription, so every pair only needs one link.
 - Keep the plugin runtime ID set to `paseo-auth-sync` on every participating host.
 - Log in normally to each provider on one host. The watcher detects local logins and pushes credentials to peers in that provider group.
 
@@ -35,7 +35,7 @@ Host-scoped settings under Settings > Plugins > Auth Sync:
 ## Data access, permissions, and limits
 
 - Reads and writes local provider credential stores and maintains a mode `0600` write-ahead journal under `<PASEO_HOME>/plugin-data/paseo-auth-sync/journal.json`.
-- Sends credentials only over direct Paseo host routes to verified peers that have the same provider enabled. Client UI views and logs never receive or print secret tokens.
+- Sends credentials only over direct Paseo host links (outbound or inbound plugin channel) to connected peers that have the same provider enabled. Client UI views and logs never receive or print secret tokens.
 - Uses an `agent.open.before` hook with a 15-second timeout that fails open if a leader is unreachable.
-- Requires a full symmetric mesh; peers without direct two-way links trigger an incomplete mesh warning and are excluded from sync groups.
+- Requires one direct link (in either direction) between every pair of hosts; peers visible only transitively through another host trigger an incomplete mesh warning and cannot participate directly.
 - Active Mistral Vibe sessions cache API keys in memory and read synced updates on the next session.

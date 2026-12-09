@@ -314,7 +314,7 @@ export function StatusScreen({ theme, layout }: PluginScreenProps) {
         <View style={styles.alertBanner}>
           <Text style={styles.alertTitle}>Incomplete Mesh Detected</Text>
           <Text style={styles.bodyText}>
-            Missing direct Paseo host links to:{" "}
+            Missing direct Paseo link (either direction) to:{" "}
             {status.incompleteMeshPeers.join(", ")}
           </Text>
         </View>
@@ -330,7 +330,7 @@ export function StatusScreen({ theme, layout }: PluginScreenProps) {
         <Text style={styles.sectionTitle}>Peers ({status.peers.length})</Text>
         {status.peers.length === 0 ? (
           <Text style={styles.mutedText}>
-            No connected peer hosts configured on this daemon.
+            No connected peer hosts yet.
           </Text>
         ) : (
           status.peers.map((peer) => {
@@ -349,6 +349,9 @@ export function StatusScreen({ theme, layout }: PluginScreenProps) {
                   </View>
                 </View>
                 <Text style={styles.mutedText}>
+                  {peer.linkDirection !== "none"
+                    ? `Link: ${peer.linkDirection} | `
+                    : ""}
                   Providers:{" "}
                   {peer.enabledProviders.length > 0
                     ? peer.enabledProviders.join(", ")

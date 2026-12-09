@@ -1,6 +1,6 @@
 export const PLUGIN_ID = "paseo-auth-sync";
 
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "0.2.0";
 
 export const SUPPORTED_PROVIDERS = [
   "claude",
@@ -18,6 +18,8 @@ export type RecordSource = "refresh" | "login" | "import";
 export type RevisionDecision = "apply" | "advance_meta_only" | "ignore";
 
 export type PeerStatus = "online" | "offline" | "no_plugin" | "incomplete_mesh";
+
+export type PeerLinkDirection = "outbound" | "inbound" | "both" | "none";
 
 export type SlotHealth =
   | "ok"
@@ -58,7 +60,8 @@ export interface UiPeerStatus {
   status: PeerStatus;
   online: boolean;
   hasPlugin: boolean;
-  mutualHello: boolean;
+  channelReady: boolean;
+  linkDirection: PeerLinkDirection;
   enabledProviders: string[];
   missingDirectPeers: string[];
 }

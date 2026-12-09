@@ -13,7 +13,8 @@ function makePeer(overrides: Partial<PeerDescriptor> = {}): PeerDescriptor {
     label: "Peer",
     online: true,
     hasPlugin: true,
-    mutualHello: true,
+    channelReady: true,
+    linkDirection: "outbound",
     enabledProviders: ["claude", "pi", "antigravity"],
     excludedProviders: [],
     knownPeerIds: [],
@@ -86,7 +87,7 @@ describe("election", () => {
     expect(electProviderLeader(vibeGroup)).toBe(mac);
   });
 
-  it("excludes offline, no_plugin, non-mutual-hello, and excluded peers", () => {
+  it("excludes offline, no_plugin, non-channel-ready, and excluded peers", () => {
     const group = buildProviderSyncGroup({
       provider: "claude",
       selfServerId: "srv_self",
@@ -96,9 +97,13 @@ describe("election", () => {
       peers: [
         makePeer({ serverId: "srv_1_offline", online: false }),
         makePeer({ serverId: "srv_2_no_plugin", hasPlugin: false }),
-        makePeer({ serverId: "srv_3_one_way", mutualHello: false }),
+        makePeer({
+          serverId: "srv_3_not_ready",
+          channelReady: false,
+          linkDirection: "none",
+        }),
         makePeer({ serverId: "srv_4_excluded", excludedProviders: ["claude"] }),
-        makePeer({ serverId: "srv_5_valid" }),
+        makePeer({ serverId: "srv_5_valid", linkDirection: "inbound" }),
       ],
     });
 
@@ -106,45 +111,149 @@ describe("election", () => {
     expect(electProviderLeader(group)).toBe("srv_5_valid");
   });
 
-  it("detects incomplete mesh when a peer knows a host without a direct link", () => {
-    const report = detectIncompleteMesh("srv_A", [
+  it("treats one-link-per-pair DAG (A->B, A->C, B->C) as complete from all perspectives", () => {
+    const aPeers = [
       makePeer({
         serverId: "srv_B",
-        knownPeerIds: ["srv_A", "srv_C", "srv_D"],
-      }),
-    ]);
-
-    expect(report.missingDirectPeers).toEqual(["srv_C", "srv_D"]);
-    expect(report.byReportingPeer.get("srv_B")).toEqual(["srv_C", "srv_D"]);
-  });
-
-  it("reports complete mesh when all reported peer IDs have direct links", () => {
-    const report = detectIncompleteMesh("srv_A", [
-      makePeer({ serverId: "srv_B", knownPeerIds: ["srv_A", "srv_C"] }),
-      makePeer({ serverId: "srv_C", knownPeerIds: ["srv_A", "srv_B"] }),
-    ]);
-
-    expect(report.missingDirectPeers).toEqual([]);
-    expect(report.byReportingPeer.size).toBe(0);
-  });
-
-  it("does not treat an asymmetric inbound-only peer as a direct link", () => {
-    const report = detectIncompleteMesh("srv_A", [
-      makePeer({
-        serverId: "srv_B",
+        linkDirection: "outbound",
         inHostDirectory: true,
         knownPeerIds: ["srv_A", "srv_C"],
       }),
       makePeer({
         serverId: "srv_C",
-        online: false,
-        mutualHello: false,
+        linkDirection: "outbound",
+        inHostDirectory: true,
+        knownPeerIds: ["srv_A", "srv_B"],
+      }),
+    ];
+    const bPeers = [
+      makePeer({
+        serverId: "srv_A",
+        linkDirection: "inbound",
+        inHostDirectory: false,
+        knownPeerIds: ["srv_B", "srv_C"],
+      }),
+      makePeer({
+        serverId: "srv_C",
+        linkDirection: "outbound",
+        inHostDirectory: true,
+        knownPeerIds: ["srv_A", "srv_B"],
+      }),
+    ];
+    const cPeers = [
+      makePeer({
+        serverId: "srv_A",
+        linkDirection: "inbound",
+        inHostDirectory: false,
+        knownPeerIds: ["srv_B", "srv_C"],
+      }),
+      makePeer({
+        serverId: "srv_B",
+        linkDirection: "inbound",
+        inHostDirectory: false,
+        knownPeerIds: ["srv_A", "srv_C"],
+      }),
+    ];
+
+    expect(detectIncompleteMesh("srv_A", aPeers).missingDirectPeers).toEqual([]);
+    expect(detectIncompleteMesh("srv_B", bPeers).missingDirectPeers).toEqual([]);
+    expect(detectIncompleteMesh("srv_C", cPeers).missingDirectPeers).toEqual([]);
+
+    const groupA = buildProviderSyncGroup({
+      provider: "claude",
+      selfServerId: "srv_A",
+      selfEnabledProviders: ["claude"],
+      selfExcludedProviders: [],
+      supportedProviders: ["claude"],
+      peers: aPeers,
+    });
+    const groupB = buildProviderSyncGroup({
+      provider: "claude",
+      selfServerId: "srv_B",
+      selfEnabledProviders: ["claude"],
+      selfExcludedProviders: [],
+      supportedProviders: ["claude"],
+      peers: bPeers,
+    });
+    const groupC = buildProviderSyncGroup({
+      provider: "claude",
+      selfServerId: "srv_C",
+      selfEnabledProviders: ["claude"],
+      selfExcludedProviders: [],
+      supportedProviders: ["claude"],
+      peers: cPeers,
+    });
+
+    expect(groupA).toEqual(["srv_A", "srv_B", "srv_C"]);
+    expect(groupB).toEqual(["srv_A", "srv_B", "srv_C"]);
+    expect(groupC).toEqual(["srv_A", "srv_B", "srv_C"]);
+    expect(electProviderLeader(groupA)).toBe("srv_A");
+    expect(electProviderLeader(groupB)).toBe("srv_A");
+    expect(electProviderLeader(groupC)).toBe("srv_A");
+  });
+
+  it("treats 3-cycle (A->B, B->C, C->A) as complete", () => {
+    const aPeers = [
+      makePeer({
+        serverId: "srv_B",
+        linkDirection: "outbound",
+        inHostDirectory: true,
+        knownPeerIds: ["srv_A", "srv_C"],
+      }),
+      makePeer({
+        serverId: "srv_C",
+        linkDirection: "inbound",
         inHostDirectory: false,
         knownPeerIds: ["srv_A", "srv_B"],
       }),
+    ];
+    expect(detectIncompleteMesh("srv_A", aPeers).missingDirectPeers).toEqual([]);
+  });
+
+  it("detects incomplete graph when B and C have no direct link", () => {
+    const reportB = detectIncompleteMesh("srv_B", [
+      makePeer({
+        serverId: "srv_A",
+        linkDirection: "inbound",
+        inHostDirectory: false,
+        knownPeerIds: ["srv_B", "srv_C"],
+      }),
+    ]);
+    expect(reportB.missingDirectPeers).toEqual(["srv_C"]);
+    expect(reportB.byReportingPeer.get("srv_A")).toEqual(["srv_C"]);
+
+    const reportC = detectIncompleteMesh("srv_C", [
+      makePeer({
+        serverId: "srv_A",
+        linkDirection: "inbound",
+        inHostDirectory: false,
+        knownPeerIds: ["srv_B", "srv_C"],
+      }),
+    ]);
+    expect(reportC.missingDirectPeers).toEqual(["srv_B"]);
+    expect(reportC.byReportingPeer.get("srv_A")).toEqual(["srv_B"]);
+  });
+
+  it("does not trigger false incomplete mesh warning while configured outbound peer is still handshaking", () => {
+    const report = detectIncompleteMesh("srv_A", [
+      makePeer({
+        serverId: "srv_B",
+        linkDirection: "outbound",
+        inHostDirectory: true,
+        knownPeerIds: ["srv_A", "srv_C"],
+      }),
+      makePeer({
+        serverId: "srv_C",
+        online: true,
+        hasPlugin: true,
+        channelReady: false,
+        linkDirection: "none",
+        inHostDirectory: true,
+        knownPeerIds: [],
+      }),
     ]);
 
-    expect(report.missingDirectPeers).toEqual(["srv_C"]);
-    expect(report.byReportingPeer.get("srv_B")).toEqual(["srv_C"]);
+    expect(report.missingDirectPeers).toEqual([]);
+    expect(report.byReportingPeer.size).toBe(0);
   });
 });

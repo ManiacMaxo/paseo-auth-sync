@@ -41,7 +41,7 @@ export function buildProviderSyncGroup(input: ProviderSyncGroupInput): string[] 
 
   for (const peer of peers) {
     if (!peer.serverId || peer.serverId === selfServerId) continue;
-    if (!peer.online || !peer.hasPlugin || !peer.mutualHello) continue;
+    if (!peer.online || !peer.hasPlugin || !peer.channelReady) continue;
     if (!peer.enabledProviders.includes(provider)) continue;
     if (peer.excludedProviders?.includes(provider)) continue;
     members.add(peer.serverId);
@@ -77,16 +77,16 @@ export function detectIncompleteMesh(
 
   for (const peer of peers) {
     if (!peer.serverId || peer.serverId === selfServerId) continue;
-    if (peer.inHostDirectory === false) {
-      missingAll.add(peer.serverId);
-      continue;
+    if (
+      (peer.online && peer.hasPlugin && peer.channelReady) ||
+      (peer.inHostDirectory === true && peer.hasPlugin !== false)
+    ) {
+      directPeerIds.add(peer.serverId);
     }
-    directPeerIds.add(peer.serverId);
   }
 
   for (const peer of peers) {
-    if (!peer.online || !peer.hasPlugin || !peer.mutualHello) continue;
-    if (peer.inHostDirectory === false) continue;
+    if (!peer.online || !peer.hasPlugin || !peer.channelReady) continue;
     const missingForPeer: string[] = [];
     for (const remoteKnownId of peer.knownPeerIds) {
       if (!remoteKnownId || remoteKnownId === selfServerId) continue;
