@@ -180,6 +180,7 @@ export class AuthSyncPluginEngine {
       this.handleReverseRpc(fromServerId, method, input),
     );
     await this.transport.start();
+    if (this.stopped) return;
     await this.refreshLocalProviders();
     await this.pushLocalPeerStateToTransport();
     await this.seedLocalAdapters();

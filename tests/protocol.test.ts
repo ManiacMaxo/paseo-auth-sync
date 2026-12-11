@@ -113,6 +113,33 @@ async function waitForCondition(
   }
 }
 
+function makeIdleLocalClient(serverId: string): LocalDaemonClient {
+  const directory: HostDirectory = {
+    self: { serverId, label: serverId },
+    hosts: [],
+  };
+  return {
+    connect: async () => undefined,
+    close: async () => undefined,
+    getProvidersSnapshot: async () => ({ entries: [] }),
+    invokePluginRpc: async () => ({}),
+    observePluginRpc: () => {
+      throw new Error("The idle local client has no plugin channel");
+    },
+    observeHosts: () => ({
+      ready: Promise.resolve({ ...directory, subscriptionId: "hosts" }),
+      subscribe: () => () => undefined,
+      release: async () => undefined,
+    }),
+    openHostRoute: async () => "route",
+    closeHostRoute: () => undefined,
+    observeEvents: () => ({
+      subscribe: () => () => undefined,
+      release: async () => undefined,
+    }),
+  };
+}
+
 describe("protocol compareRevision and digest diff", () => {
   it("prevents equal-payload rollback (A@gen1 -> B@gen2 -> A@gen3)", () => {
     const aGen1 = makeMeta({ generation: 1, payloadHash: "hash_A", updatedAtMs: 100 });
@@ -211,6 +238,81 @@ describe("PaseoRelayTransport", () => {
       listen: "127.0.0.1:6767",
       localCredential: "token_value_for_test_12345678901234567890123",
     });
+  });
+
+  it("waits for paseo.pid to publish a listen address before it connects", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-bootstrap-"));
+    tempDirs.push(dir);
+    const pidPath = join(dir, "paseo.pid");
+    await writeFile(pidPath, JSON.stringify({ pid: 1234, listen: null }), "utf8");
+    await writeFile(join(dir, "local-credential"), "test-credential\n", "utf8");
+
+    const connectedListens: string[] = [];
+    const bootstrapReader = vi.fn(readLocalPaseoBootstrap);
+    const transport = new PaseoRelayTransport({
+      paseoHome: dir,
+      bootstrapReader,
+      bootstrapRetryBaseMs: 5,
+      clientFactory: {
+        createLocalClient: (bootstrap) => {
+          connectedListens.push(bootstrap.listen);
+          return makeIdleLocalClient("srv_A");
+        },
+        createRemoteClient: () => {
+          throw new Error("No peers exist in this test");
+        },
+      },
+    });
+
+    const started = transport.start();
+    await waitForCondition(() => bootstrapReader.mock.calls.length >= 3);
+    expect(connectedListens).toEqual([]);
+
+    await writeFile(
+      pidPath,
+      JSON.stringify({ pid: 1234, listen: "127.0.0.1:6767" }),
+      "utf8",
+    );
+    await started;
+
+    expect(connectedListens).toEqual(["127.0.0.1:6767"]);
+    expect(transport.selfServerId).toBe("srv_A");
+    await transport.stop();
+  });
+
+  it("cancels a pending startup when the engine stops", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-bootstrap-"));
+    tempDirs.push(dir);
+    const bootstrapReader = vi.fn(async () => {
+      throw new Error("paseo.pid is missing a valid listen address");
+    });
+    const createLocalClient = vi.fn(() => makeIdleLocalClient("srv_A"));
+    const adapter = new FakeAdapter("claude");
+    const watch = vi.spyOn(adapter, "watch");
+    const engine = new AuthSyncPluginEngine({
+      transport: new PaseoRelayTransport({
+        paseoHome: dir,
+        bootstrapReader,
+        bootstrapRetryBaseMs: 60_000,
+        clientFactory: {
+          createLocalClient,
+          createRemoteClient: () => {
+            throw new Error("No peers exist in this test");
+          },
+        },
+      }),
+      adapters: new AdapterRegistry([adapter]),
+      journal: new AuthJournal(join(dir, "journal.json")),
+    });
+
+    const started = engine.start();
+    await waitForCondition(() => bootstrapReader.mock.calls.length === 1);
+    await engine.stop();
+    await started;
+
+    expect(createLocalClient).not.toHaveBeenCalled();
+    expect(watch).not.toHaveBeenCalled();
+    expect(bootstrapReader).toHaveBeenCalledTimes(1);
   });
 
   it("passes unix://, tcp://, and host:port listen addresses directly to createHostClient", () => {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { platform } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { HostDirectory, HostSummary } from "@getpaseo/client";
 import { createHostChannelTransport, createHostClient } from "@getpaseo/client/node";
 import type {
@@ -98,12 +99,15 @@ export interface PaseoRelayClientFactory {
   ): RoutedDaemonClient;
 }
 
+const BOOTSTRAP_RETRY_CAP_MS = 5_000;
+
 export interface PaseoRelayTransportOptions {
   paseoHome?: string;
   env?: NodeJS.ProcessEnv;
   getExcludedProviders?: () => string[];
   bootstrapReader?: (paseoHome: string) => Promise<LocalBootstrapInfo>;
   clientFactory?: PaseoRelayClientFactory;
+  bootstrapRetryBaseMs?: number;
   noPluginRetryBaseMs?: number;
   transientRetryBaseMs?: number;
   reverseRpcTimeoutMs?: number;
@@ -232,10 +236,12 @@ export class PaseoRelayTransport implements MeshTransport {
   private readonly getExcludedProviders: () => string[];
   private readonly bootstrapReader: (paseoHome: string) => Promise<LocalBootstrapInfo>;
   private readonly clientFactory: PaseoRelayClientFactory;
+  private readonly bootstrapRetryBaseMs: number;
   private readonly noPluginRetryBaseMs: number;
   private readonly transientRetryBaseMs: number;
   private readonly reverseRpcTimeoutMs: number;
   private readonly welcomeTimeoutMs: number;
+  private bootstrapAbort: AbortController | null = null;
   private localClient: LocalDaemonClient | null = null;
   private hostsSub: { release(): Promise<void> } | null = null;
   private hostsUnsub: (() => void) | null = null;
@@ -258,6 +264,7 @@ export class PaseoRelayTransport implements MeshTransport {
     this.getExcludedProviders = options.getExcludedProviders ?? (() => []);
     this.bootstrapReader = options.bootstrapReader ?? readLocalPaseoBootstrap;
     this.clientFactory = options.clientFactory ?? createDefaultClientFactory();
+    this.bootstrapRetryBaseMs = options.bootstrapRetryBaseMs ?? 250;
     this.noPluginRetryBaseMs = options.noPluginRetryBaseMs ?? 30_000;
     this.transientRetryBaseMs = options.transientRetryBaseMs ?? 2_000;
     this.reverseRpcTimeoutMs = options.reverseRpcTimeoutMs ?? 35_000;
@@ -290,7 +297,8 @@ export class PaseoRelayTransport implements MeshTransport {
   async start(): Promise<void> {
     this.stopped = false;
     this.localExcludedProviders = [...this.getExcludedProviders()].sort(compareAscii);
-    const bootstrap = await this.bootstrapReader(this.paseoHome);
+    const bootstrap = await this.waitForBootstrap();
+    if (!bootstrap) return;
     const localClient = this.clientFactory.createLocalClient(bootstrap);
     this.localClient = localClient;
     await localClient.connect();
@@ -338,8 +346,38 @@ export class PaseoRelayTransport implements MeshTransport {
     await this.applyHostDirectory(initial);
   }
 
+  private async waitForBootstrap(): Promise<LocalBootstrapInfo | null> {
+    const abort = new AbortController();
+    this.bootstrapAbort = abort;
+    let lastReason: string | null = null;
+
+    for (let attempt = 0; !abort.signal.aborted; attempt += 1) {
+      try {
+        const bootstrap = await this.bootstrapReader(this.paseoHome);
+        return abort.signal.aborted ? null : bootstrap;
+      } catch (error) {
+        const reason = redactError(error);
+        if (reason !== lastReason) {
+          console.error(
+            `[paseo-auth-sync] Waiting for the local daemon: ${reason}`,
+          );
+          lastReason = reason;
+        }
+      }
+      const delayMs = Math.min(
+        this.bootstrapRetryBaseMs * 2 ** attempt,
+        BOOTSTRAP_RETRY_CAP_MS,
+      );
+      await sleep(delayMs, undefined, { signal: abort.signal }).catch(
+        () => undefined,
+      );
+    }
+    return null;
+  }
+
   async stop(): Promise<void> {
     this.stopped = true;
+    this.bootstrapAbort?.abort();
     this.hostsUnsub?.();
     this.hostsUnsub = null;
     this.eventsUnsub?.();
