@@ -37,7 +37,7 @@ import {
 
 export interface LocalBootstrapInfo {
   listen: string;
-  localCredential: string;
+  localCredential?: string;
 }
 
 export interface PluginRpcSubscription {
@@ -118,19 +118,19 @@ export async function readLocalPaseoBootstrap(
   paseoHome: string,
 ): Promise<LocalBootstrapInfo> {
   const pidPath = join(paseoHome, "paseo.pid");
-  const credPath = join(paseoHome, "local-credential");
+  const pidParsed = JSON.parse(await fs.readFile(pidPath, "utf8")) as {
+    ownerEndpoint?: unknown;
+    listen?: unknown;
+  };
+  if (typeof pidParsed.ownerEndpoint === "string" && pidParsed.ownerEndpoint.trim()) {
+    return { listen: pidParsed.ownerEndpoint.trim() };
+  }
 
-  const [pidRaw, credRaw] = await Promise.all([
-    fs.readFile(pidPath, "utf8"),
-    fs.readFile(credPath, "utf8"),
-  ]);
-
-  const pidParsed = JSON.parse(pidRaw) as { listen?: unknown };
   if (typeof pidParsed.listen !== "string" || !pidParsed.listen.trim()) {
     throw new Error("paseo.pid is missing a valid listen address");
   }
 
-  const localCredential = credRaw.trim();
+  const localCredential = (await fs.readFile(join(paseoHome, "local-credential"), "utf8")).trim();
   if (!localCredential) {
     throw new Error("local-credential file is empty");
   }
@@ -149,9 +149,10 @@ export function createDefaultClientFactory(
       const client = hostClientCreator(bootstrap.listen, {
         clientId: `paseo-auth-sync-local-${randomUUID()}`,
         clientType: "cli",
-        localCredential: () => bootstrap.localCredential,
+        ...(bootstrap.localCredential ? { localCredential: () => bootstrap.localCredential } : {}),
         reconnect: { enabled: true },
       });
+      // SAFETY: The SDK client implements the local relay subset; tests inject a narrower client.
       return client as unknown as LocalDaemonClient;
     },
     createRemoteClient(
@@ -165,12 +166,14 @@ export function createDefaultClientFactory(
         clientType: "cli",
         reconnect: { enabled: false },
         transportFactory: createHostChannelTransport(
+          // SAFETY: The default factory receives the SDK client created by createLocalClient.
           localClient as unknown as ReturnType<typeof createHostClient>,
           serverId,
           scopeId,
           routeId,
         ),
       });
+      // SAFETY: The SDK client provides the routed RPC subset used by this transport.
       return client as unknown as RoutedDaemonClient;
     },
   };
@@ -908,6 +911,7 @@ export class PaseoRelayTransport implements MeshTransport {
         try {
           localClient.closeHostRoute(routeId);
         } catch {
+          console.warn("[paseo-auth-sync] Failed to close route after connection error");
         }
         throw error;
       }
@@ -1166,6 +1170,7 @@ export class PaseoRelayTransport implements MeshTransport {
     try {
       await client.invokePluginRpc(PLUGIN_ID, "mesh.reply", reply);
     } catch {
+      console.warn("[paseo-auth-sync] Mesh reply delivery failed");
     }
   }
 
@@ -1322,6 +1327,7 @@ export class PaseoRelayTransport implements MeshTransport {
       try {
         this.localClient.closeHostRoute(routeId);
       } catch {
+        console.warn("[paseo-auth-sync] Failed to close peer route");
       }
     }
   }
