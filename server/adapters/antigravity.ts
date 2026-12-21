@@ -106,34 +106,32 @@ export class AntigravityAuthAdapter implements ProviderAuthAdapter {
     return resolveAntigravityCachePath(this.env, this.homeDir);
   }
 
-  private async readStoredObject(): Promise<Record<string, unknown> | null> {
+  private async readKeyring(account: string): Promise<string | null> {
     if (this.platform === "darwin") {
-      const raw = await readMacosKeychain(
-        this.runner,
-        KEYRING_SERVICE,
-        KEYRING_ACCOUNT,
-        { expectStructured: true },
-      );
-      if (raw) {
-        const decoded = decodeAntigravityRaw(raw);
-        if (decoded) return decoded;
-      }
-    } else if (this.platform === "linux") {
-      const raw = await readLinuxSecretTool(this.runner, {
-        service: KEYRING_SERVICE,
-        username: KEYRING_ACCOUNT,
-      });
-      if (raw) {
-        const decoded = decodeAntigravityRaw(raw);
-        if (decoded) return decoded;
-      }
+      return readMacosKeychain(this.runner, KEYRING_SERVICE, account, { expectStructured: true });
     }
+    if (this.platform === "linux") {
+      return readLinuxSecretTool(this.runner, { service: KEYRING_SERVICE, username: account });
+    }
+    return null;
+  }
 
+  private async resolveStore() {
+    const account = "antigravity-unified";
+    const file = this.fallbackFilePath + "-unified";
+    const raw = await this.readKeyring(account);
+    if (raw || existsSync(file)) return { account, file, raw };
+    return { account: KEYRING_ACCOUNT, file: this.fallbackFilePath, raw: await this.readKeyring(KEYRING_ACCOUNT) };
+  }
+
+  private async readStoredObject(): Promise<Record<string, unknown> | null> {
+    const { raw, file } = await this.resolveStore();
+    if (raw) return decodeAntigravityRaw(raw);
     try {
-      const fileRaw = await fs.readFile(this.fallbackFilePath, "utf8");
-      return decodeAntigravityRaw(fileRaw);
-    } catch {
-      return null;
+      return decodeAntigravityRaw(await fs.readFile(file, "utf8"));
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+      throw error;
     }
   }
 
@@ -180,17 +178,18 @@ export class AntigravityAuthAdapter implements ProviderAuthAdapter {
       throw new Error("Invalid Antigravity payload: missing token.access_token");
     }
 
+    const { account, file } = await this.resolveStore();
     const encodedKeyring = encodeGoKeyringPayload(envelope.payload);
     if (this.platform === "darwin") {
       await writeMacosKeychain(
         this.runner,
         KEYRING_SERVICE,
-        KEYRING_ACCOUNT,
+        account,
         encodedKeyring,
       );
-      if (existsSync(this.fallbackFilePath)) {
+      if (existsSync(file)) {
         await writeFileAtomic0600(
-          this.fallbackFilePath,
+          file,
           JSON.stringify(envelope.payload, null, 2),
         );
       }
@@ -201,13 +200,13 @@ export class AntigravityAuthAdapter implements ProviderAuthAdapter {
       const storedInKeyring = await writeLinuxSecretTool(
         this.runner,
         "Antigravity OAuth Token",
-        { service: KEYRING_SERVICE, username: KEYRING_ACCOUNT },
+        { service: KEYRING_SERVICE, username: account },
         encodedKeyring,
       );
       if (storedInKeyring) {
-        if (existsSync(this.fallbackFilePath)) {
+        if (existsSync(file)) {
           await writeFileAtomic0600(
-            this.fallbackFilePath,
+            file,
             JSON.stringify(envelope.payload, null, 2),
           );
         }
@@ -216,7 +215,7 @@ export class AntigravityAuthAdapter implements ProviderAuthAdapter {
     }
 
     await writeFileAtomic0600(
-      this.fallbackFilePath,
+      file,
       JSON.stringify(envelope.payload, null, 2),
     );
   }
@@ -266,7 +265,7 @@ export class AntigravityAuthAdapter implements ProviderAuthAdapter {
 
   watch(onChange: () => void, pollIntervalMs: number): () => void {
     return watchPathsAndPoll(
-      [this.fallbackFilePath],
+      [this.fallbackFilePath, this.fallbackFilePath + "-unified"],
       onChange,
       pollIntervalMs,
       this.platform === "darwin" || this.platform === "linux",
