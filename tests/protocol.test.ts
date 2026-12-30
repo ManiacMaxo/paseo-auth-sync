@@ -982,7 +982,7 @@ describe("PaseoRelayTransport", () => {
   });
 });
 
-describe("AuthSyncPluginEngine security, hook fail-open, and notification debounce", () => {
+describe("AuthSyncPluginEngine security and hook fail-open", () => {
   const tempDirs: string[] = [];
 
   afterEach(async () => {
@@ -1322,9 +1322,9 @@ describe("AuthSyncPluginEngine security, hook fail-open, and notification deboun
     await engine.stop();
   });
 
-  it("debounces incomplete-mesh notifications and cancels when peer connects in time", async () => {
+  it("does not send notifications for incomplete mesh peers", async () => {
     vi.useFakeTimers();
-    const dir = await mkdtemp(join(tmpdir(), "paseo-debounce-"));
+    const dir = await mkdtemp(join(tmpdir(), "paseo-incomplete-mesh-"));
     tempDirs.push(dir);
     const journal = new AuthJournal(join(dir, "journal.json"));
 
@@ -1369,43 +1369,14 @@ describe("AuthSyncPluginEngine security, hook fail-open, and notification deboun
       adapters: new AdapterRegistry([new FakeAdapter("claude")]),
       journal,
       notifications: { send: notificationsSend },
-      incompleteMeshNotifyDelayMs: 5_000,
     });
 
     await engine.start();
     peerListener?.();
 
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(notificationsSend).not.toHaveBeenCalled();
-
-    peers.push({
-      serverId: "srv_C",
-      label: "Host C",
-      online: true,
-      hasPlugin: true,
-      channelReady: true,
-      linkDirection: "inbound",
-      inHostDirectory: false,
-      enabledProviders: ["claude"],
-      excludedProviders: [],
-      knownPeerIds: ["srv_A", "srv_B"],
-    });
-    peerListener?.();
-
-    await vi.advanceTimersByTimeAsync(6_000);
-    expect(notificationsSend).not.toHaveBeenCalled();
-
-    peers[0].knownPeerIds = ["srv_A", "srv_C", "srv_D"];
-    peerListener?.();
-
-    await vi.advanceTimersByTimeAsync(4_900);
-    expect(notificationsSend).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(200);
-    expect(notificationsSend).toHaveBeenCalledTimes(1);
-    expect(notificationsSend).toHaveBeenCalledWith(
-      expect.objectContaining({ key: "incomplete-mesh:srv_D" }),
-    );
+    expect(engine.getUiStatus().incompleteMeshPeers).toEqual(["srv_C"]);
 
     await engine.stop();
   });

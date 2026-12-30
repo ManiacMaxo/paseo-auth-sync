@@ -71,7 +71,6 @@ export interface AuthSyncPluginEngineOptions {
   now?: () => number;
   hookRefreshTimeoutMs?: number;
   hookWakeWaitTimeoutMs?: number;
-  incompleteMeshNotifyDelayMs?: number;
 }
 
 export class AuthSyncPluginEngine {
@@ -83,13 +82,10 @@ export class AuthSyncPluginEngine {
   private readonly now: () => number;
   private readonly hookRefreshTimeoutMs: number;
   private readonly hookWakeWaitTimeoutMs: number;
-  private readonly incompleteMeshNotifyDelayMs: number;
   private readonly scheduler: RefreshScheduler;
   private readonly wakeMonitor: WakeMonitor;
   private readonly watcher: CredentialWatcher;
   private readonly statusListeners = new Set<(snapshot: UiStatusSnapshot) => void>();
-  private readonly notifiedMissingPeers = new Set<string>();
-  private readonly incompleteMeshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly syncedMutualPeers = new Set<string>();
   private settings: AuthSyncSettings;
   private localEnabledProviders: string[] = [];
@@ -107,8 +103,6 @@ export class AuthSyncPluginEngine {
     this.now = options.now ?? (() => Date.now());
     this.hookRefreshTimeoutMs = options.hookRefreshTimeoutMs ?? 15_000;
     this.hookWakeWaitTimeoutMs = options.hookWakeWaitTimeoutMs ?? 10_000;
-    this.incompleteMeshNotifyDelayMs =
-      options.incompleteMeshNotifyDelayMs ?? 10_000;
     this.settings = options.initialSettings ?? DEFAULT_AUTH_SYNC_SETTINGS;
 
     this.scheduler = new RefreshScheduler({
@@ -206,10 +200,6 @@ export class AuthSyncPluginEngine {
     this.wakeMonitor.stop();
     this.watcher.stop();
     this.scheduler.stop();
-    for (const timer of this.incompleteMeshTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.incompleteMeshTimers.clear();
     if (this.antiEntropyTimer !== null) {
       clearInterval(this.antiEntropyTimer);
       this.antiEntropyTimer = null;
@@ -373,59 +363,8 @@ export class AuthSyncPluginEngine {
     }
   }
 
-  private sendIncompleteMeshNotification(missingId: string): Promise<void> {
-    return this.sendNotification({
-      title: "Incomplete Paseo auth sync mesh",
-      body: `Peer ${missingId} is visible through another host but has no direct link in either direction.`,
-      key: `incomplete-mesh:${missingId}`,
-    });
-  }
-
   private handleTopologyChange(): void {
     const peers = this.transport.listPeers();
-    const report = detectIncompleteMesh(this.transport.selfServerId, peers);
-    const missingSet = new Set(report.missingDirectPeers);
-
-    for (const [id, timer] of this.incompleteMeshTimers.entries()) {
-      if (!missingSet.has(id)) {
-        clearTimeout(timer);
-        this.incompleteMeshTimers.delete(id);
-      }
-    }
-    for (const id of [...this.notifiedMissingPeers]) {
-      if (!missingSet.has(id)) {
-        this.notifiedMissingPeers.delete(id);
-      }
-    }
-
-    for (const missingId of report.missingDirectPeers) {
-      if (this.notifiedMissingPeers.has(missingId)) continue;
-      if (this.incompleteMeshNotifyDelayMs <= 0) {
-        this.notifiedMissingPeers.add(missingId);
-        void this.sendIncompleteMeshNotification(missingId);
-        continue;
-      }
-      if (this.incompleteMeshTimers.has(missingId)) continue;
-      const timer = setTimeout(() => {
-        this.incompleteMeshTimers.delete(missingId);
-        if (this.stopped) return;
-        const latest = detectIncompleteMesh(
-          this.transport.selfServerId,
-          this.transport.listPeers(),
-        );
-        if (
-          latest.missingDirectPeers.includes(missingId) &&
-          !this.notifiedMissingPeers.has(missingId)
-        ) {
-          this.notifiedMissingPeers.add(missingId);
-          void this.sendIncompleteMeshNotification(missingId);
-        }
-      }, this.incompleteMeshNotifyDelayMs);
-      if (typeof timer === "object" && "unref" in timer) {
-        timer.unref();
-      }
-      this.incompleteMeshTimers.set(missingId, timer);
-    }
 
     const activeMutualIds = new Set<string>();
     const newlyConnectedPeers: PeerDescriptor[] = [];
