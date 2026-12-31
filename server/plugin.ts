@@ -1,7 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
-  MESH_SYNC_RPCS,
-  type MeshSyncRpcMethod,
+  MESH_PAYLOAD_RPCS,
+  type MeshPayloadRpcMethod,
   type meshDigestRpc,
   type meshPullRpc,
   type meshPushRpc,
@@ -328,33 +328,33 @@ export class AuthSyncPluginEngine {
 
   private async handleReverseRpc(
     fromServerId: string,
-    method: MeshSyncRpcMethod,
+    method: MeshPayloadRpcMethod,
     input: unknown,
   ): Promise<unknown> {
     switch (method) {
       case "mesh.digest": {
-        const parsed = MESH_SYNC_RPCS["mesh.digest"].input.parse(input);
+        const parsed = MESH_PAYLOAD_RPCS["mesh.digest"].input.parse(input);
         if (parsed.fromServerId !== fromServerId) {
           throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
         }
         return this.handleMeshDigest(parsed);
       }
       case "mesh.pull": {
-        const parsed = MESH_SYNC_RPCS["mesh.pull"].input.parse(input);
+        const parsed = MESH_PAYLOAD_RPCS["mesh.pull"].input.parse(input);
         if (parsed.fromServerId !== fromServerId) {
           throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
         }
         return this.handleMeshPull(parsed);
       }
       case "mesh.push": {
-        const parsed = MESH_SYNC_RPCS["mesh.push"].input.parse(input);
+        const parsed = MESH_PAYLOAD_RPCS["mesh.push"].input.parse(input);
         if (parsed.fromServerId !== fromServerId) {
           throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
         }
         return this.handleMeshPush(parsed);
       }
       case "mesh.refresh": {
-        const parsed = MESH_SYNC_RPCS["mesh.refresh"].input.parse(input);
+        const parsed = MESH_PAYLOAD_RPCS["mesh.refresh"].input.parse(input);
         if (parsed.fromServerId !== fromServerId) {
           throw new Error(`Sender mismatch on ${method}: expected ${fromServerId}`);
         }
@@ -1126,6 +1126,8 @@ export class AuthSyncPluginEngine {
           hasPlugin: peer.hasPlugin,
           channelReady: peer.channelReady,
           linkDirection: peer.linkDirection,
+          ...(peer.hops !== undefined ? { hops: peer.hops } : {}),
+          ...(peer.viaServerIds !== undefined ? { viaServerIds: [...peer.viaServerIds] } : {}),
           enabledProviders: [...peer.enabledProviders].sort(compareAscii),
           missingDirectPeers: missing,
         };

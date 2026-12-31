@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   meshChannelStream,
   meshDigestRpc,
+  meshForwardRpc,
   meshPeerStateRpc,
   meshPullRpc,
   meshPushRpc,
@@ -60,6 +61,7 @@ export default function contribute(server: PluginServerContext) {
     transport.handleMeshPeerState(input),
   );
   server.handle(meshReplyRpc, (input) => transport.handleMeshReply(input));
+  server.handle(meshForwardRpc, (input) => transport.handleMeshForward(input));
   server.handle(meshDigestRpc, (input) => engine.handleMeshDigest(input));
   server.handle(meshPullRpc, (input) => engine.handleMeshPull(input));
   server.handle(meshPushRpc, (input) => engine.handleMeshPush(input));

@@ -335,6 +335,17 @@ export function StatusScreen({ theme, layout }: PluginScreenProps) {
         ) : (
           status.peers.map((peer) => {
             const color = peerBadgeColor(peer.status, theme.colors);
+            const peerLabelById = new Map(
+              status.peers.map((entry) => [entry.serverId, entry.label]),
+            );
+            const viaText =
+              peer.linkDirection === "relayed" &&
+              peer.viaServerIds &&
+              peer.viaServerIds.length > 0
+                ? ` (${peer.hops ?? peer.viaServerIds.length + 1} hops via ${peer.viaServerIds
+                    .map((id) => peerLabelById.get(id) ?? id)
+                    .join(" -> ")})`
+                : "";
             return (
               <View key={peer.serverId} style={styles.slotCard}>
                 <View style={styles.row}>
@@ -350,7 +361,7 @@ export function StatusScreen({ theme, layout }: PluginScreenProps) {
                 </View>
                 <Text style={styles.mutedText}>
                   {peer.linkDirection !== "none"
-                    ? `Link: ${peer.linkDirection} | `
+                    ? `Link: ${peer.linkDirection}${viaText} | `
                     : ""}
                   Providers:{" "}
                   {peer.enabledProviders.length > 0

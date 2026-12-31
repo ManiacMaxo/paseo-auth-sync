@@ -1781,3 +1781,454 @@ describe("3-node one-link-per-pair mesh integration (A->B, A->C, B->C)", () => {
     }
   });
 });
+
+describe("Multi-hop daisy-chain integration (A -> B <- C -> D)", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("syncs credentials, elects one leader, and forwards refresh/push across a 4-node daisy chain even when middle relay excludes the provider", async () => {
+    interface ChainNode {
+      serverId: string;
+      label: string;
+      adapter: FakeAdapter;
+      journal: AuthJournal;
+      transport: PaseoRelayTransport;
+      engine: AuthSyncPluginEngine;
+      outboundTargets: string[];
+      setOnlineTargets: (targets: string[]) => void;
+    }
+
+    const nowMs = 1_700_100_000_000;
+    const nodes = new Map<string, ChainNode>();
+
+    const createChainNode = (
+      serverId: string,
+      label: string,
+      initialOutboundTargets: string[],
+      excludeProviders: string[] = [],
+    ): ChainNode => {
+      const dir = join(
+        tmpdir(),
+        `paseo-chain-${serverId}-${Math.random().toString(36).slice(2)}`,
+      );
+      tempDirs.push(dir);
+      const journal = new AuthJournal(join(dir, "journal.json"));
+      const adapter = new FakeAdapter("claude");
+      let currentOutbound = [...initialOutboundTargets];
+      let hostsObserver:
+        | {
+            snapshot(snapshot: HostDirectory): void;
+            update(message: { type: string; payload?: unknown }): void;
+          }
+        | undefined;
+
+      const buildHostDirectory = (): HostDirectory => ({
+        self: { serverId, label },
+        hosts: currentOutbound.map((targetId) => ({
+          registrationId: `reg-${serverId}-${targetId}`,
+          serverId: targetId,
+          label: nodes.get(targetId)?.label ?? targetId,
+          source: { id: "owner", key: "k" },
+          metadata: {},
+          enabled: true,
+          status: "online",
+          targetDescription: `mock://${targetId}`,
+          lastOnlineAt: null,
+          nextRetryAt: null,
+          error: null,
+        })),
+      });
+
+      const transport = new PaseoRelayTransport({
+        bootstrapReader: async () => ({
+          listen: `ws://127.0.0.1:0/${serverId}`,
+          localCredential: "tok",
+        }),
+        getExcludedProviders: () => excludeProviders,
+        clientFactory: {
+          createLocalClient: () => ({
+            connect: async () => undefined,
+            close: async () => undefined,
+            getProvidersSnapshot: async () => ({
+              entries: [{ provider: "claude", enabled: true, status: "ready" }],
+            }),
+            invokePluginRpc: async () => undefined,
+            observePluginRpc: () => ({
+              ready: Promise.resolve({ subscriptionId: "local-unused" }),
+              subscribe: () => () => undefined,
+              release: async () => undefined,
+            }),
+            observeHosts: () => ({
+              ready: Promise.resolve({
+                ...buildHostDirectory(),
+                subscriptionId: `hosts-sub-${serverId}`,
+              }),
+              subscribe(observer) {
+                hostsObserver = observer;
+                queueMicrotask(() => {
+                  observer.snapshot(buildHostDirectory());
+                });
+                return () => {
+                  hostsObserver = undefined;
+                };
+              },
+              release: async () => undefined,
+            }),
+            openHostRoute: async (targetId) => `route-${serverId}-${targetId}`,
+            closeHostRoute: () => undefined,
+            observeEvents: () => ({
+              subscribe: () => () => undefined,
+              release: async () => undefined,
+            }),
+          }),
+          createRemoteClient: (_local, targetServerId) => {
+            const abortCtrls: AbortController[] = [];
+            return {
+              connect: async () => undefined,
+              close: async () => {
+                for (const ctrl of abortCtrls) {
+                  ctrl.abort();
+                }
+              },
+              getProvidersSnapshot: async () => ({ entries: [] }),
+              invokePluginRpc: async (_pluginId, method, input) => {
+                const target = nodes.get(targetServerId);
+                if (!target) {
+                  throw new Error(`Peer ${targetServerId} unavailable`);
+                }
+                if (method === "mesh.peer_state") {
+                  return target.transport.handleMeshPeerState(
+                    input as Parameters<PaseoRelayTransport["handleMeshPeerState"]>[0],
+                  );
+                }
+                if (method === "mesh.reply") {
+                  return target.transport.handleMeshReply(
+                    input as Parameters<PaseoRelayTransport["handleMeshReply"]>[0],
+                  );
+                }
+                if (method === "mesh.forward") {
+                  return target.transport.handleMeshForward(
+                    input as Parameters<PaseoRelayTransport["handleMeshForward"]>[0],
+                  );
+                }
+                if (method === "mesh.digest") {
+                  return target.engine.handleMeshDigest(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshDigest"]>[0],
+                  );
+                }
+                if (method === "mesh.pull") {
+                  return target.engine.handleMeshPull(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshPull"]>[0],
+                  );
+                }
+                if (method === "mesh.push") {
+                  return target.engine.handleMeshPush(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshPush"]>[0],
+                  );
+                }
+                if (method === "mesh.refresh") {
+                  return target.engine.handleMeshRefresh(
+                    input as Parameters<AuthSyncPluginEngine["handleMeshRefresh"]>[0],
+                  );
+                }
+                throw new Error(`Unexpected RPC ${method}`);
+              },
+              observePluginRpc: (_pluginId, method, input) => {
+                expect(method).toBe("mesh.channel");
+                const abortCtrl = new AbortController();
+                abortCtrls.push(abortCtrl);
+                const subId = `sub-${serverId}-${targetServerId}-${Math.random()}`;
+                let observerRef:
+                  | {
+                      snapshot(snapshot: { subscriptionId: string }): void;
+                      update(message: { type: string; payload?: unknown }): void;
+                      error?(error: unknown): void;
+                    }
+                  | undefined;
+
+                const ready = new Promise<{ subscriptionId: string }>((resolve, reject) => {
+                  queueMicrotask(() => {
+                    const target = nodes.get(targetServerId);
+                    if (!target) {
+                      const err = new Error(`Target ${targetServerId} unavailable`);
+                      observerRef?.error?.(err);
+                      reject(err);
+                      return;
+                    }
+                    try {
+                      target.transport.handleMeshChannel(
+                        input as Parameters<PaseoRelayTransport["handleMeshChannel"]>[0],
+                        {
+                          push: async (event) => {
+                            if (abortCtrl.signal.aborted) return;
+                            observerRef?.update({
+                              type: "plugin.rpc.event",
+                              payload: { subscriptionId: subId, event },
+                            });
+                          },
+                          signal: abortCtrl.signal,
+                        },
+                      );
+                      observerRef?.snapshot({ subscriptionId: subId });
+                      resolve({ subscriptionId: subId });
+                    } catch (err) {
+                      observerRef?.error?.(err);
+                      reject(err);
+                    }
+                  });
+                });
+
+                return {
+                  ready,
+                  subscribe(observer) {
+                    observerRef = observer;
+                    return () => {
+                      observerRef = undefined;
+                    };
+                  },
+                  release: async () => {
+                    abortCtrl.abort();
+                  },
+                };
+              },
+            };
+          },
+        },
+      });
+
+      const engine = new AuthSyncPluginEngine({
+        transport,
+        adapters: new AdapterRegistry([adapter]),
+        journal,
+        now: () => nowMs,
+        initialSettings: {
+          ...DEFAULT_AUTH_SYNC_SETTINGS,
+          leaderSettleSeconds: 0,
+          excludeProviders,
+        },
+      });
+
+      const record: ChainNode = {
+        serverId,
+        label,
+        adapter,
+        journal,
+        transport,
+        engine,
+        outboundTargets: currentOutbound,
+        setOnlineTargets: (nextTargets: string[]) => {
+          currentOutbound = [...nextTargets];
+          hostsObserver?.update({
+            type: "hosts.changed",
+            payload: { directory: buildHostDirectory() },
+          });
+        },
+      };
+      nodes.set(serverId, record);
+      return record;
+    };
+
+    const nodeA = createChainNode("srv_A", "Host A", ["srv_B"]);
+    const nodeB = createChainNode("srv_B", "Host B", [], ["claude"]);
+    const nodeC = createChainNode("srv_C", "Host C", ["srv_B", "srv_D"]);
+    const nodeD = createChainNode("srv_D", "Host D", []);
+
+    const gen1Payload = {
+      claudeAiOauth: {
+        accessToken: "chain-acc-1",
+        refreshToken: "chain-ref-1",
+        expiresAt: nowMs + 60_000,
+      },
+    };
+    nodeA.adapter.records = [
+      {
+        meta: {
+          provider: "claude",
+          slot: "default",
+          kind: "oauth",
+          generation: 1,
+          updatedAtMs: nowMs,
+          expiresAtMs: nowMs + 60_000,
+          hasRefreshToken: true,
+          originServerId: "srv_A",
+          accountFingerprint: "fp-chain",
+          payloadHash: hashPayload(gen1Payload),
+          source: "login",
+        },
+        payload: gen1Payload,
+      },
+    ];
+
+    nodeA.adapter.onRefresh = async (current) => {
+      const nextPayload = {
+        claudeAiOauth: {
+          accessToken: "chain-acc-2",
+          refreshToken: "chain-ref-2",
+          expiresAt: nowMs + 3_600_000,
+        },
+      };
+      return {
+        meta: {
+          ...current.meta,
+          generation: current.meta.generation + 1,
+          updatedAtMs: nowMs + 10,
+          expiresAtMs: nowMs + 3_600_000,
+          originServerId: "srv_A",
+          payloadHash: hashPayload(nextPayload),
+          source: "refresh",
+        },
+        payload: nextPayload,
+      };
+    };
+
+    try {
+      await nodeD.engine.start();
+      await nodeB.engine.start();
+      await nodeC.engine.start();
+      await nodeA.engine.start();
+
+      await waitForCondition(() => {
+        const sA = nodeA.engine.getUiStatus();
+        const sD = nodeD.engine.getUiStatus();
+        return (
+          sA.peers.filter((p) => p.channelReady).length === 3 &&
+          sD.peers.filter((p) => p.channelReady).length === 3 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 1 &&
+          nodeD.journal.getMeta("claude", "default")?.generation === 1
+        );
+      });
+
+      const sA = nodeA.engine.getUiStatus();
+      const sB = nodeB.engine.getUiStatus();
+      const sC = nodeC.engine.getUiStatus();
+      const sD = nodeD.engine.getUiStatus();
+
+      expect(sA.incompleteMeshPeers).toEqual([]);
+      expect(sB.incompleteMeshPeers).toEqual([]);
+      expect(sC.incompleteMeshPeers).toEqual([]);
+      expect(sD.incompleteMeshPeers).toEqual([]);
+
+      const peerCFromA = sA.peers.find((p) => p.serverId === "srv_C");
+      const peerDFromA = sA.peers.find((p) => p.serverId === "srv_D");
+      expect(peerCFromA?.linkDirection).toBe("relayed");
+      expect(peerCFromA?.hops).toBe(2);
+      expect(peerCFromA?.viaServerIds).toEqual(["srv_B"]);
+      expect(peerDFromA?.linkDirection).toBe("relayed");
+      expect(peerDFromA?.hops).toBe(3);
+      expect(peerDFromA?.viaServerIds).toEqual(["srv_B", "srv_C"]);
+
+      expect(sA.providers[0].leaderServerId).toBe("srv_A");
+      expect(sC.providers[0].leaderServerId).toBe("srv_A");
+      expect(sD.providers[0].leaderServerId).toBe("srv_A");
+      expect(sD.providers[0].memberServerIds).toEqual(["srv_A", "srv_C", "srv_D"]);
+      expect(nodeB.journal.getMeta("claude", "default")).toBeUndefined();
+
+      const refreshRes = await nodeD.engine.handleUiRefreshNow({
+        provider: "claude",
+        slot: "default",
+      });
+      expect(refreshRes.ok).toBe(true);
+      expect(refreshRes.status).toBe("refreshed");
+
+      await waitForCondition(
+        () =>
+          nodeA.journal.getMeta("claude", "default")?.generation === 2 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 2 &&
+          nodeD.journal.getMeta("claude", "default")?.generation === 2,
+      );
+      expect(nodeB.journal.getMeta("claude", "default")).toBeUndefined();
+
+      const gen3Payload = {
+        claudeAiOauth: {
+          accessToken: "chain-acc-3-from-d",
+          refreshToken: "chain-ref-3-from-d",
+          expiresAt: nowMs + 7_200_000,
+        },
+      };
+      await nodeD.adapter.writeSlot({
+        meta: {
+          provider: "claude",
+          slot: "default",
+          kind: "oauth",
+          generation: 3,
+          updatedAtMs: nowMs + 100,
+          expiresAtMs: nowMs + 7_200_000,
+          hasRefreshToken: true,
+          originServerId: "srv_D",
+          accountFingerprint: "fp-chain",
+          payloadHash: hashPayload(gen3Payload),
+          source: "login",
+        },
+        payload: gen3Payload,
+      });
+
+      const pushRes = await nodeD.engine.handleUiPushLocal({
+        provider: "claude",
+        slot: "default",
+      });
+      expect(pushRes.ok).toBe(true);
+      expect(pushRes.pushedPeers).toBe(2);
+
+      await waitForCondition(
+        () =>
+          nodeA.journal.getMeta("claude", "default")?.generation === 3 &&
+          nodeC.journal.getMeta("claude", "default")?.generation === 3,
+      );
+
+      await expect(
+        nodeB.transport.handleMeshForward({
+          originServerId: "srv_A",
+          targetServerId: "srv_D",
+          method: "mesh.digest",
+          input: { fromServerId: "srv_A", records: [] },
+          ttl: 0,
+          visited: ["srv_A"],
+        }),
+      ).rejects.toThrow(/TTL exceeded/);
+
+      await expect(
+        nodeB.transport.handleMeshForward({
+          originServerId: "srv_A",
+          targetServerId: "srv_D",
+          method: "mesh.digest",
+          input: { fromServerId: "srv_A", records: [] },
+          ttl: 4,
+          visited: ["srv_A", "srv_B"],
+        }),
+      ).rejects.toThrow(/Routing loop/);
+
+      await expect(
+        nodeD.transport.handleMeshForward({
+          originServerId: "srv_A",
+          targetServerId: "srv_D",
+          method: "mesh.digest",
+          input: { fromServerId: "srv_SPOOF", records: [] },
+          ttl: 4,
+          visited: ["srv_A", "srv_B", "srv_C"],
+        }),
+      ).rejects.toThrow(/Sender mismatch/);
+
+      nodeC.setOnlineTargets(["srv_D"]);
+      await waitForCondition(
+        () =>
+          nodeA.engine.getUiStatus().peers.filter((p) => p.channelReady).length === 1 &&
+          nodeC.engine.getUiStatus().providers[0].leaderServerId === "srv_C" &&
+          nodeD.engine.getUiStatus().providers[0].leaderServerId === "srv_C",
+      );
+      expect(nodeA.engine.getUiStatus().peers.map((p) => p.serverId)).toEqual(["srv_B"]);
+    } finally {
+      await Promise.allSettled([
+        nodeA.engine.stop(),
+        nodeB.engine.stop(),
+        nodeC.engine.stop(),
+        nodeD.engine.stop(),
+      ]);
+    }
+  });
+});

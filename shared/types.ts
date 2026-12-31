@@ -19,7 +19,7 @@ export type RevisionDecision = "apply" | "advance_meta_only" | "ignore";
 
 export type PeerStatus = "online" | "offline" | "no_plugin" | "incomplete_mesh";
 
-export type PeerLinkDirection = "outbound" | "inbound" | "both" | "none";
+export type PeerLinkDirection = "outbound" | "inbound" | "both" | "relayed" | "none";
 
 export type SlotHealth =
   | "ok"
@@ -54,6 +54,16 @@ export interface AuthRecordEnvelope {
   payload: Record<string, unknown>;
 }
 
+export interface LinkStateEntry {
+  serverId: string;
+  label: string;
+  epoch: number;
+  seq: number;
+  enabledProviders: string[];
+  excludedProviders: string[];
+  directPeerIds: string[];
+}
+
 export interface UiPeerStatus {
   serverId: string;
   label: string;
@@ -62,6 +72,8 @@ export interface UiPeerStatus {
   hasPlugin: boolean;
   channelReady: boolean;
   linkDirection: PeerLinkDirection;
+  hops?: number;
+  viaServerIds?: string[];
   enabledProviders: string[];
   missingDirectPeers: string[];
 }

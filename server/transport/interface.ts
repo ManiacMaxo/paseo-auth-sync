@@ -1,4 +1,4 @@
-import type { MeshSyncRpcMethod } from "../../shared/contracts";
+import type { MeshPayloadRpcMethod } from "../../shared/contracts";
 import type { PeerLinkDirection } from "../../shared/types";
 
 export interface ProviderSnapshotEntry {
@@ -14,6 +14,8 @@ export interface PeerDescriptor {
   hasPlugin: boolean;
   channelReady: boolean;
   linkDirection: PeerLinkDirection;
+  hops?: number;
+  viaServerIds?: string[];
   inHostDirectory?: boolean;
   enabledProviders: string[];
   excludedProviders?: string[];
@@ -22,7 +24,7 @@ export interface PeerDescriptor {
 
 export type ReverseRpcHandler = (
   fromServerId: string,
-  method: MeshSyncRpcMethod,
+  method: MeshPayloadRpcMethod,
   input: unknown,
 ) => Promise<unknown>;
 

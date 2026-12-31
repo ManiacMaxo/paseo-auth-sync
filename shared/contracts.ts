@@ -22,7 +22,15 @@ export const PeerLinkDirectionSchema = z.enum([
   "outbound",
   "inbound",
   "both",
+  "relayed",
   "none",
+]);
+
+export const MeshPayloadRpcMethodSchema = z.enum([
+  "mesh.digest",
+  "mesh.pull",
+  "mesh.push",
+  "mesh.refresh",
 ]);
 
 export const MeshSyncRpcMethodSchema = z.enum([
@@ -30,6 +38,7 @@ export const MeshSyncRpcMethodSchema = z.enum([
   "mesh.pull",
   "mesh.push",
   "mesh.refresh",
+  "mesh.forward",
 ]);
 
 export const SlotHealthSchema = z.enum([
@@ -66,11 +75,22 @@ export const AuthRecordEnvelopeSchema = z.object({
   payload: z.record(z.string(), z.unknown()),
 });
 
+export const LinkStateEntrySchema = z.object({
+  serverId: z.string().min(1),
+  label: z.string(),
+  epoch: z.number().int().nonnegative(),
+  seq: z.number().int().nonnegative(),
+  enabledProviders: z.array(z.string()),
+  excludedProviders: z.array(z.string()),
+  directPeerIds: z.array(z.string()),
+});
+
 export const PeerStateFieldsSchema = z.object({
   label: z.string(),
   enabledProviders: z.array(z.string()),
   excludedProviders: z.array(z.string()),
   knownPeerIds: z.array(z.string()),
+  topology: z.array(LinkStateEntrySchema).optional(),
 });
 
 export const MeshChannelInputSchema = PeerStateFieldsSchema.extend({
@@ -201,11 +221,36 @@ export const meshRefreshRpc = defineRpc({
   }),
 });
 
+export const meshForwardRpc = defineRpc({
+  name: "mesh.forward",
+  input: z.object({
+    originServerId: z.string().min(1),
+    targetServerId: z.string().min(1),
+    method: MeshPayloadRpcMethodSchema,
+    input: z.unknown(),
+    ttl: z.number().int().min(0).max(16),
+    visited: z.array(z.string().min(1)).max(16),
+  }),
+  output: z.object({
+    output: z.unknown(),
+  }),
+});
+
+export const MESH_PAYLOAD_RPCS = {
+  "mesh.digest": meshDigestRpc,
+  "mesh.pull": meshPullRpc,
+  "mesh.push": meshPushRpc,
+  "mesh.refresh": meshRefreshRpc,
+} as const;
+
+export type MeshPayloadRpcMethod = keyof typeof MESH_PAYLOAD_RPCS;
+
 export const MESH_SYNC_RPCS = {
   "mesh.digest": meshDigestRpc,
   "mesh.pull": meshPullRpc,
   "mesh.push": meshPushRpc,
   "mesh.refresh": meshRefreshRpc,
+  "mesh.forward": meshForwardRpc,
 } as const;
 
 export type MeshSyncRpcMethod = keyof typeof MESH_SYNC_RPCS;
@@ -218,6 +263,8 @@ export const UiPeerStatusSchema = z.object({
   hasPlugin: z.boolean(),
   channelReady: z.boolean(),
   linkDirection: PeerLinkDirectionSchema,
+  hops: z.number().int().positive().optional(),
+  viaServerIds: z.array(z.string()).optional(),
   enabledProviders: z.array(z.string()),
   missingDirectPeers: z.array(z.string()),
 });

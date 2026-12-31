@@ -12,14 +12,18 @@ import type {
   SubscriptionInput,
 } from "@getpaseo/plugin";
 import {
+  MESH_PAYLOAD_RPCS,
   MESH_SYNC_RPCS,
   MeshChannelEventSchema,
+  type MeshPayloadRpcMethod,
   type MeshSyncRpcMethod,
   type meshChannelStream,
+  type meshForwardRpc,
   type meshPeerStateRpc,
   type meshReplyRpc,
 } from "../../shared/contracts";
 import {
+  type LinkStateEntry,
   PLUGIN_ID,
   PLUGIN_VERSION,
   type PeerLinkDirection,
@@ -27,6 +31,16 @@ import {
 import { resolvePaseoHome } from "../journal";
 import { redactError } from "../redact";
 import { compareAscii } from "../election";
+import {
+  MAX_FORWARD_TTL,
+  type RouteEntry,
+  computeRoutingTable,
+  exportReachableTopology,
+  linkStateContentEquals,
+  mergeTopologyIntoLinkState,
+  normalizeLinkStateEntry,
+  pruneUnreachableLinkState,
+} from "../routing";
 import {
   type MeshTransport,
   type PeerDescriptor,
@@ -251,6 +265,8 @@ export class PaseoRelayTransport implements MeshTransport {
   private eventsSub: { release(): Promise<void> } | null = null;
   private eventsUnsub: (() => void) | null = null;
   private readonly peers = new Map<string, UnifiedPeerState>();
+  private readonly linkState = new Map<string, LinkStateEntry>();
+  private routes = new Map<string, RouteEntry>();
   private readonly pendingReverseCalls = new Map<string, PendingReverseCall>();
   private readonly peerListeners = new Set<() => void>();
   private readonly providerListeners = new Set<() => void>();
@@ -258,6 +274,8 @@ export class PaseoRelayTransport implements MeshTransport {
   private localEnabledProviders: string[] = [];
   private localExcludedProviders: string[] = [];
   private localStateSeeded = false;
+  private selfEpoch = Date.now();
+  private selfSeq = 0;
   private _selfServerId = "";
   private _selfLabel = "";
   private stopped = false;
@@ -396,6 +414,8 @@ export class PaseoRelayTransport implements MeshTransport {
     }
     await Promise.allSettled(closePromises);
     this.peers.clear();
+    this.linkState.clear();
+    this.routes.clear();
 
     if (this.eventsSub) {
       await this.eventsSub.release().catch(() => undefined);
@@ -414,22 +434,89 @@ export class PaseoRelayTransport implements MeshTransport {
   }
 
   listPeers(): PeerDescriptor[] {
-    return [...this.peers.values()].map((peer) => {
-      const linkDirection = this.getLinkDirection(peer);
+    const descriptors: PeerDescriptor[] = [];
+    const emittedIds = new Set<string>();
+
+    for (const peer of this.peers.values()) {
+      emittedIds.add(peer.serverId);
       const channelReady = this.isChannelReady(peer);
-      return {
+      if (channelReady) {
+        descriptors.push({
+          serverId: peer.serverId,
+          label: peer.label,
+          online: true,
+          hasPlugin: peer.hasPlugin,
+          channelReady: true,
+          linkDirection: this.getLinkDirection(peer),
+          hops: 1,
+          viaServerIds: [],
+          inHostDirectory: peer.outbound.inHostDirectory,
+          enabledProviders: [...peer.enabledProviders],
+          excludedProviders: [...peer.excludedProviders],
+          knownPeerIds: [...peer.knownPeerIds],
+        });
+        continue;
+      }
+
+      const route = this.routes.get(peer.serverId);
+      const lsa = this.linkState.get(peer.serverId);
+      if (route && route.hops >= 2 && lsa) {
+        descriptors.push({
+          serverId: peer.serverId,
+          label: lsa.label || peer.label,
+          online: true,
+          hasPlugin: true,
+          channelReady: true,
+          linkDirection: "relayed",
+          hops: route.hops,
+          viaServerIds: [...route.viaServerIds],
+          inHostDirectory: peer.outbound.inHostDirectory,
+          enabledProviders: [...lsa.enabledProviders],
+          excludedProviders: [...lsa.excludedProviders],
+          knownPeerIds: [...lsa.directPeerIds],
+        });
+        continue;
+      }
+
+      descriptors.push({
         serverId: peer.serverId,
         label: peer.label,
         online: this.isPeerOnline(peer),
         hasPlugin: peer.hasPlugin,
-        channelReady,
-        linkDirection,
+        channelReady: false,
+        linkDirection: this.getLinkDirection(peer),
         inHostDirectory: peer.outbound.inHostDirectory,
         enabledProviders: [...peer.enabledProviders],
         excludedProviders: [...peer.excludedProviders],
         knownPeerIds: [...peer.knownPeerIds],
-      };
-    });
+      });
+    }
+
+    const relayedIds = [...this.routes.keys()]
+      .filter((id) => !emittedIds.has(id))
+      .sort(compareAscii);
+
+    for (const serverId of relayedIds) {
+      const route = this.routes.get(serverId);
+      const lsa = this.linkState.get(serverId);
+      if (!route || !lsa) continue;
+      descriptors.push({
+        serverId,
+        label: lsa.label || serverId,
+        online: true,
+        hasPlugin: true,
+        channelReady: true,
+        linkDirection: "relayed",
+        hops: route.hops,
+        viaServerIds: [...route.viaServerIds],
+        inHostDirectory: false,
+        enabledProviders: [...lsa.enabledProviders],
+        excludedProviders: [...lsa.excludedProviders],
+        knownPeerIds: [...lsa.directPeerIds],
+      });
+    }
+
+    return descriptors;
   }
 
   async listLocalProviders(): Promise<ProviderSnapshotEntry[]> {
@@ -445,6 +532,51 @@ export class PaseoRelayTransport implements MeshTransport {
   }
 
   async invoke<TInput, TOutput>(
+    targetServerId: string,
+    method: string,
+    input: TInput,
+  ): Promise<TOutput> {
+    const directPeer = this.peers.get(targetServerId);
+    if (
+      directPeer &&
+      (this.isOutboundReady(directPeer) || this.isInboundReady(directPeer))
+    ) {
+      return this.invokeDirect<TInput, TOutput>(targetServerId, method, input);
+    }
+
+    const route = this.routes.get(targetServerId);
+    if (route && route.hops >= 2) {
+      if (!(method in MESH_PAYLOAD_RPCS)) {
+        throw new Error(`Unsupported forwarded RPC method: ${method}`);
+      }
+      const payloadMethod = method as MeshPayloadRpcMethod;
+      const response = await this.invokeDirect<
+        RpcInput<typeof meshForwardRpc>,
+        RpcOutput<typeof meshForwardRpc>
+      >(route.nextHopServerId, "mesh.forward", {
+        originServerId: this._selfServerId,
+        targetServerId,
+        method: payloadMethod,
+        input,
+        ttl: MAX_FORWARD_TTL,
+        visited: [this._selfServerId],
+      });
+      const contract = MESH_PAYLOAD_RPCS[payloadMethod];
+      const parsed = contract.output.safeParse(response.output);
+      if (!parsed.success) {
+        throw new Error(`Invalid forwarded RPC output for ${payloadMethod}`);
+      }
+      return parsed.data as TOutput;
+    }
+
+    if (directPeer) {
+      return this.invokeDirect<TInput, TOutput>(targetServerId, method, input);
+    }
+
+    throw new Error(`Peer ${targetServerId} is not online`);
+  }
+
+  private async invokeDirect<TInput, TOutput>(
     targetServerId: string,
     method: string,
     input: TInput,
@@ -479,6 +611,7 @@ export class PaseoRelayTransport implements MeshTransport {
           }
           await this.disconnectOutbound(peer);
           this.scheduleOutboundRetry(peer, "no_plugin");
+          this.refreshSelfLinkStateAndRoutes();
           this.emitPeersChanged();
         }
         throw error;
@@ -497,6 +630,67 @@ export class PaseoRelayTransport implements MeshTransport {
     }
 
     throw new Error(`Peer ${targetServerId} is not online`);
+  }
+
+  async handleMeshForward(
+    input: RpcInput<typeof meshForwardRpc>,
+  ): Promise<RpcOutput<typeof meshForwardRpc>> {
+    if (this.stopped || !this._selfServerId) {
+      throw new Error("Auth Sync transport is not ready");
+    }
+    if (input.ttl <= 0) {
+      throw new Error(`Forward TTL exceeded for ${input.targetServerId}`);
+    }
+    if (input.originServerId === this._selfServerId) {
+      throw new Error("Cannot forward RPC originated from self");
+    }
+    if (input.visited.includes(this._selfServerId)) {
+      throw new Error(`Routing loop detected at ${this._selfServerId}`);
+    }
+
+    if (input.targetServerId === this._selfServerId) {
+      if (!this.reverseRpcHandler) {
+        throw new Error("Reverse RPC handler is not registered");
+      }
+      const contract = MESH_PAYLOAD_RPCS[input.method];
+      const parsedInput = contract.input.safeParse(input.input);
+      if (!parsedInput.success) {
+        throw new Error(`Invalid forwarded input for ${input.method}`);
+      }
+      if (parsedInput.data.fromServerId !== input.originServerId) {
+        throw new Error(
+          `Sender mismatch on forwarded ${input.method}: expected ${input.originServerId}`,
+        );
+      }
+      const output = await this.reverseRpcHandler(
+        input.originServerId,
+        input.method,
+        parsedInput.data,
+      );
+      return { output };
+    }
+
+    const route = this.routes.get(input.targetServerId);
+    if (!route || !route.nextHopServerId) {
+      throw new Error(`No route to peer ${input.targetServerId}`);
+    }
+    if (input.visited.includes(route.nextHopServerId)) {
+      throw new Error(
+        `Routing loop avoided toward ${input.targetServerId} via ${route.nextHopServerId}`,
+      );
+    }
+
+    return this.invokeDirect<
+      RpcInput<typeof meshForwardRpc>,
+      RpcOutput<typeof meshForwardRpc>
+    >(route.nextHopServerId, "mesh.forward", {
+      originServerId: input.originServerId,
+      targetServerId: input.targetServerId,
+      method: input.method,
+      input: input.input,
+      ttl: input.ttl - 1,
+      visited: [...input.visited, this._selfServerId],
+    });
   }
 
   onPeersChanged(listener: () => void): () => void {
@@ -551,6 +745,7 @@ export class PaseoRelayTransport implements MeshTransport {
     peer.enabledProviders = [...input.enabledProviders];
     peer.excludedProviders = [...input.excludedProviders];
     peer.knownPeerIds = [...input.knownPeerIds];
+    this.ingestRemoteTopology(input.serverId, input.topology, true);
 
     const localState = this.buildLocalStateFields();
     peer.lastSentStateSig = JSON.stringify(localState);
@@ -582,6 +777,7 @@ export class PaseoRelayTransport implements MeshTransport {
         } else if (!this.isChannelReady(current)) {
           current.lastSentStateSig = null;
         }
+        this.refreshSelfLinkStateAndRoutes();
         void this.syncLocalPeerStateToPeers();
         this.emitPeersChanged();
       },
@@ -606,6 +802,14 @@ export class PaseoRelayTransport implements MeshTransport {
     peer.enabledProviders = [...input.enabledProviders];
     peer.excludedProviders = [...input.excludedProviders];
     peer.knownPeerIds = [...input.knownPeerIds];
+    const topologyChanged = this.ingestRemoteTopology(
+      input.serverId,
+      input.topology,
+      false,
+    );
+    if (topologyChanged) {
+      void this.syncLocalPeerStateToPeers();
+    }
     this.emitPeersChanged();
     return { accepted: true };
   }
@@ -717,17 +921,110 @@ export class PaseoRelayTransport implements MeshTransport {
     return ids.sort(compareAscii);
   }
 
+  private refreshSelfLinkStateAndRoutes(): boolean {
+    if (!this._selfServerId) {
+      const hadRoutes = this.routes.size > 0;
+      this.routes.clear();
+      return hadRoutes;
+    }
+
+    const directPeerIds = this.getActiveDirectPeerIds();
+    const candidate = normalizeLinkStateEntry({
+      serverId: this._selfServerId,
+      label: this._selfLabel,
+      epoch: this.selfEpoch,
+      seq: this.selfSeq,
+      enabledProviders: [...this.localEnabledProviders],
+      excludedProviders: [...this.localExcludedProviders],
+      directPeerIds,
+    });
+
+    const existingSelf = this.linkState.get(this._selfServerId);
+    let changed = false;
+    if (!existingSelf || !linkStateContentEquals(existingSelf, candidate)) {
+      this.selfSeq += 1;
+      this.linkState.set(
+        this._selfServerId,
+        normalizeLinkStateEntry({
+          ...candidate,
+          epoch: this.selfEpoch,
+          seq: this.selfSeq,
+        }),
+      );
+      changed = true;
+    }
+
+    const directSet = new Set(directPeerIds);
+    const nextRoutes = computeRoutingTable(
+      this._selfServerId,
+      directSet,
+      this.linkState,
+    );
+    const pruned = pruneUnreachableLinkState(
+      this._selfServerId,
+      nextRoutes,
+      this.linkState,
+    );
+    if (
+      pruned ||
+      nextRoutes.size !== this.routes.size ||
+      [...nextRoutes.entries()].some(([id, route]) => {
+        const prev = this.routes.get(id);
+        return (
+          !prev ||
+          prev.nextHopServerId !== route.nextHopServerId ||
+          prev.hops !== route.hops
+        );
+      })
+    ) {
+      changed = true;
+    }
+    this.routes = nextRoutes;
+    return changed;
+  }
+
+  private ingestRemoteTopology(
+    senderServerId: string,
+    topology: readonly LinkStateEntry[] | undefined,
+    forceReplaceDirectSender: boolean,
+  ): boolean {
+    let changed = this.refreshSelfLinkStateAndRoutes();
+    if (topology && topology.length > 0 && this._selfServerId) {
+      const merged = mergeTopologyIntoLinkState(
+        this._selfServerId,
+        senderServerId,
+        topology,
+        this.linkState,
+        { forceReplaceDirectSender },
+      );
+      if (merged) {
+        changed = true;
+      }
+    }
+    if (this.refreshSelfLinkStateAndRoutes()) {
+      changed = true;
+    }
+    return changed;
+  }
+
   private buildLocalStateFields(): {
     label: string;
     enabledProviders: string[];
     excludedProviders: string[];
     knownPeerIds: string[];
+    topology: LinkStateEntry[];
   } {
+    this.refreshSelfLinkStateAndRoutes();
     return {
       label: this._selfLabel,
       enabledProviders: [...this.localEnabledProviders],
       excludedProviders: [...this.localExcludedProviders],
       knownPeerIds: this.getActiveDirectPeerIds(),
+      topology: exportReachableTopology(
+        this._selfServerId,
+        this.routes,
+        this.linkState,
+      ),
     };
   }
 
@@ -1047,6 +1344,7 @@ export class PaseoRelayTransport implements MeshTransport {
               peer.outbound.retryKind = "none";
               peer.outbound.retryAttempts = 0;
               peer.lastSentStateSig = JSON.stringify(localState);
+              this.ingestRemoteTopology(peer.serverId, event.topology, true);
               resolveWelcome();
               this.emitPeersChanged();
               void this.syncLocalPeerStateToPeers();
@@ -1059,6 +1357,14 @@ export class PaseoRelayTransport implements MeshTransport {
               peer.enabledProviders = [...event.enabledProviders];
               peer.excludedProviders = [...event.excludedProviders];
               peer.knownPeerIds = [...event.knownPeerIds];
+              const topologyChanged = this.ingestRemoteTopology(
+                peer.serverId,
+                event.topology,
+                false,
+              );
+              if (topologyChanged) {
+                void this.syncLocalPeerStateToPeers();
+              }
               this.emitPeersChanged();
               return;
             }
@@ -1127,24 +1433,32 @@ export class PaseoRelayTransport implements MeshTransport {
       ) {
         return;
       }
-      if (!this.reverseRpcHandler) {
-        throw new Error("Reverse RPC handler is not registered");
-      }
       const contract = MESH_SYNC_RPCS[request.method];
       const parsedInput = contract.input.safeParse(request.input);
       if (!parsedInput.success) {
         throw new Error(`Invalid input for ${request.method}`);
       }
-      if (parsedInput.data.fromServerId !== peer.serverId) {
-        throw new Error(
-          `Sender mismatch on ${request.method}: expected ${peer.serverId}`,
+      let output: unknown;
+      if (request.method === "mesh.forward") {
+        output = await this.handleMeshForward(
+          parsedInput.data as RpcInput<typeof meshForwardRpc>,
+        );
+      } else {
+        if (!this.reverseRpcHandler) {
+          throw new Error("Reverse RPC handler is not registered");
+        }
+        const payloadInput = parsedInput.data as { fromServerId: string };
+        if (payloadInput.fromServerId !== peer.serverId) {
+          throw new Error(
+            `Sender mismatch on ${request.method}: expected ${peer.serverId}`,
+          );
+        }
+        output = await this.reverseRpcHandler(
+          peer.serverId,
+          request.method,
+          parsedInput.data,
         );
       }
-      const output = await this.reverseRpcHandler(
-        peer.serverId,
-        request.method,
-        parsedInput.data,
-      );
       reply = {
         channelId,
         callId: request.callId,
@@ -1249,6 +1563,7 @@ export class PaseoRelayTransport implements MeshTransport {
     } else if (peer.outbound.inHostDirectory && peer.outbound.hostOnline) {
       this.scheduleOutboundRetry(peer, unavailable ? "no_plugin" : "transient");
     }
+    this.refreshSelfLinkStateAndRoutes();
     void this.syncLocalPeerStateToPeers();
     this.emitPeersChanged();
   }
